@@ -118,7 +118,7 @@ home-gallery/
 
 ### שרת
 
-השרת רץ על Python רגיל, בלי חבילות חיצוניות:
+השרת נוסה ונבדק רק על לינוקס. הוא רץ על Python רגיל, בלי חבילות חיצוניות:
 
 ```bash
 cd server
@@ -126,13 +126,59 @@ cd server
 # בדיקות
 python3 -m unittest discover -s tests -v
 
-# הרצה מקומית לבדיקה
+# הרצה מקומית לבדיקה בלבד
 GALLERY_DATA=/tmp/gallery-data python3 -m gallery_refactor.server
 ```
 
 ברירת המחדל המקומית היא `127.0.0.1:8878`. משתני סביבה: `HOST`, `PORT`, `GALLERY_DATA`, `IDENTITY`, ו־`HTTPS` עם `CERTFILE`/`KEYFILE` אם רוצים HTTPS. בפריסה אמיתית `IDENTITY=account`, והזהות היא חשבון הגלריה — לא חשבון הרשת.
 
-גיבוי של השרת הוא מסד הנתונים ותיקיית הקבצים המוצפנים יחד.
+#### איפה הנתונים נשמרים?
+
+בלי הגדרה אחרת, וכשמריצים את השרת מתוך תיקיית `server/`, הנתונים נשמרים ב־`../data` — כלומר בתיקיית `data/` שבשורש ה־clone:
+
+```text
+<clone>/
+├── app/
+├── server/
+└── data/            # נוצרת אוטומטית בעליית השרת הראשונה
+    ├── gallery.db   # מסד הנתונים
+    ├── blobs/       # התמונות המוצפנות, לפי hash: blobs/aa/bb/<sha256>.enc
+    └── access.log
+```
+
+הדוגמה שלמעלה עם `/tmp/gallery-data` היא לבדיקה מקומית בלבד: `/tmp` עלול להתנקות, ואסור לשמור שם תמונות אמיתיות.
+
+#### מיקום אחסון קבוע: `GALLERY_DATA`
+
+מיקום האחסון לא קבוע בקוד — הוא נקבע במשתנה הסביבה `GALLERY_DATA`, במקום שממנו מריצים את השרת. בפריסה אמיתית כדאי להגדיר נתיב מוחלט וקבוע, מחוץ לתיקיית הקוד, כדי שעדכון קוד או clone חדש לא יזיזו את הנתונים.
+
+בהרצה ידנית מהטרמינל, מגדירים אותו לפני פקודת ההרצה:
+
+```bash
+cd server
+GALLERY_DATA=/var/lib/home-gallery/data IDENTITY=account python3 -m gallery_refactor.server
+```
+
+אם השרת רץ כשירות systemd, משנים את ההגדרה בקובץ היחידה של השירות, תחת `[Service]`:
+
+```ini
+[Service]
+WorkingDirectory=/path/to/home-gallery/server
+Environment=GALLERY_DATA=/var/lib/home-gallery/data
+Environment=IDENTITY=account
+ExecStart=/usr/bin/python3 -m gallery_refactor.server
+```
+
+ואז טוענים מחדש ומפעילים מחדש:
+
+```bash
+sudo systemctl daemon-reload
+sudo systemctl restart <שם-השירות>
+```
+
+מעבר למיקום חדש: עוצרים את השרת, מעבירים את כל תיקיית הנתונים (`gallery.db` ו־`blobs/` יחד) למקום החדש, מעדכנים את `GALLERY_DATA` לנתיב החדש, ורק אז מפעילים שוב. אם מצביעים על תיקייה ריקה, השרת יתחיל שם מאפס — התמונות לא עברו, הן נשארו במיקום הישן.
+
+גיבוי של השרת הוא כל תיקיית הנתונים יחד: מסד הנתונים ותיקיית הקבצים המוצפנים.
 
 ### אפליקציה
 
