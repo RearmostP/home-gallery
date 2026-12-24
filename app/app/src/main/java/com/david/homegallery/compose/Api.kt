@@ -37,7 +37,8 @@ data class AlbumsData(
 )
 
 const val MAIN_ALBUM = ".main"
-const val DEFAULT_SERVER = "http://100.x.x.x:8768"
+// No built-in server: a fresh install must enter its own address.
+const val DEFAULT_SERVER = ""
 
 /**
  * לקוח API לשרת הגלריה במרכז המחשוב.

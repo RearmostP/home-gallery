@@ -2225,7 +2225,7 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                             Text("כתובת שרת", color = NTxt,
                                                 fontSize = 16.sp,
                                                 fontWeight = FontWeight.SemiBold)
-                                            Text("מרכז המחשוב, דרך ה-Tailscale " +
+                                            Text("השרת שלך, דרך ה-Tailscale " +
                                                 "שבאפליקציה או של המכשיר",
                                                 color = NDim, fontSize = 13.sp,
                                                 modifier = Modifier.padding(top = 3.dp))
@@ -2244,6 +2244,11 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                                             serverText = it
                                                         },
                                                         singleLine = true,
+                                                        placeholder = {
+                                                            Text(
+                                                                "http://100.x.x.x:8769",
+                                                                color = NDim)
+                                                        },
                                                         keyboardOptions =
                                                             KeyboardOptions(
                                                                 keyboardType =

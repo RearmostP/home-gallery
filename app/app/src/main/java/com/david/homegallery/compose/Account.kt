@@ -23,7 +23,7 @@ import javax.crypto.spec.SecretKeySpec
  * מסלול יצירת משתמש (לפי דוד): שם פרטי ומשפחה וסיסמה שהמשתמש
  * בוחר. אין מייל ואין טלפון — גלריה פרטית, כולם מכירים את כולם.
  * הסיסמה נשארת רק בטלפון ולא נשלחת לשרת לעולם; היא מצפינה כאן
- * את המפתח הפרטי X25519. לשרת (POST /users, פורט 8769 במרכז)
+ * את המפתח הפרטי X25519. לשרת (POST /users)
  * נשלחים רק השם, המפתח הציבורי ועטיפות הכספת האטומות.
  *
  * מסלול הצפנה סופי (הוחלט 2026-12-22): סיסמה פותחת כספת בהקמה
@@ -50,7 +50,9 @@ import javax.crypto.spec.SecretKeySpec
  */
 object Account {
     private const val PREFS = "gallery"
-    const val DEFAULT_ACCOUNT_SERVER = "http://100.x.x.x:8769"
+    // No built-in server address: each user enters their own server
+    // (for example http://100.x.x.x:8769) on first connection.
+    const val DEFAULT_ACCOUNT_SERVER = ""
 
     data class Info(
         val userId: String,

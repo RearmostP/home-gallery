@@ -701,6 +701,7 @@ private fun InitialConnectionFields(
         value = serverText,
         onValueChange = onServerChange,
         label = "כתובת שרת",
+        placeholder = "http://100.x.x.x:8769",
         icon = Icons.Outlined.Dns,
         error = serverError,
         keyboardType = KeyboardType.Uri,
@@ -841,6 +842,7 @@ private fun OnboardingField(
     onValueChange: (String) -> Unit,
     label: String,
     icon: ImageVector,
+    placeholder: String? = null,
     error: String?,
     modifier: Modifier = Modifier,
     keyboardType: KeyboardType = KeyboardType.Text,
@@ -855,6 +857,9 @@ private fun OnboardingField(
                 value = value,
                 onValueChange = onValueChange,
                 label = { Text(label, color = ODim, fontSize = 14.sp) },
+                placeholder = placeholder?.let {
+                    { Text(it, color = ODim, fontSize = 14.sp) }
+                },
                 leadingIcon = {
                     Icon(icon, contentDescription = null, tint = ODim,
                         modifier = Modifier.size(21.dp))

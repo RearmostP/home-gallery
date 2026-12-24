@@ -8,6 +8,9 @@ set -euo pipefail
 
 cd "$(dirname "$0")"
 SSH="$HOME/workspace/ai-server/ssh-center.sh"
+# Base URL of your own gallery server, e.g. http://100.x.x.x:8769
+# (no personal address is baked into this script).
+: "${GALLERY_BASE:?set GALLERY_BASE to your gallery server base URL}"
 
 python3 -m unittest discover -s tests
 
@@ -19,7 +22,7 @@ tar --exclude='__pycache__' --exclude='*.bak*' -czf "$TARBALL" \
 
 "$SSH" 'cat > /tmp/gallery-refactor-deploy.tar.gz' < "$TARBALL"
 
-"$SSH" 'bash -s' <<'REMOTE'
+"$SSH" "GALLERY_BASE='$GALLERY_BASE' bash -s" <<'REMOTE'
 set -euo pipefail
 STAGING="$(mktemp -d /tmp/gallery-refactor-staging-XXXXXX)"
 tar -xzf /tmp/gallery-refactor-deploy.tar.gz -C "$STAGING"
@@ -42,12 +45,12 @@ grep '^Environment=IDENTITY=' "$UNIT"
 
 verify() {
     for _ in $(seq 1 30); do
-        if curl -sf -m 3 http://100.x.x.x:8769/health >/dev/null; then
+        if curl -sf -m 3 $GALLERY_BASE/health >/dev/null; then
             break
         fi
         sleep 1
     done
-    curl -sf -m 5 http://100.x.x.x:8769/health
+    curl -sf -m 5 $GALLERY_BASE/health
     echo
     python3 - <<'PY'
 import sqlite3
@@ -84,7 +87,7 @@ print("sessions table:", q(
 PY
     # Without a session token the network alone is not an identity.
     code="$(curl -s -o /dev/null -w '%{http_code}' -m 5 \
-        -H 'X-Client: gallery' http://100.x.x.x:8769/albums)"
+        -H 'X-Client: gallery' $GALLERY_BASE/albums)"
     echo "unauthenticated /albums: HTTP $code (expect 403)"
     test "$code" = "403"
 }
