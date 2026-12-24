@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.Matrix
 import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
@@ -618,26 +617,7 @@ private fun makeZipThumb(bytes: ByteArray, dst: File): Boolean {
         val opts = BitmapFactory.Options().apply { inSampleSize = sample }
         var bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
             ?: return false
-        val rotation = try {
-            val exif = ExifInterface(ByteArrayInputStream(bytes))
-            when (exif.getAttributeInt(
-                ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL
-            )) {
-                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
-                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
-                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
-                else -> 0f
-            }
-        } catch (_: Exception) {
-            0f
-        }
-        if (rotation != 0f) {
-            val matrix = Matrix().apply { postRotate(rotation) }
-            val rotated = Bitmap.createBitmap(
-                bmp, 0, 0, bmp.width, bmp.height, matrix, true)
-            if (rotated != bmp) bmp.recycle()
-            bmp = rotated
-        }
+        bmp = applyExifOrientation(bmp, exifOrientation(bytes))
         val maxDim = maxOf(bmp.width, bmp.height)
         if (maxDim > 360) {
             val scale = 360f / maxDim

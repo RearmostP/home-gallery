@@ -202,6 +202,9 @@ private object EncThumbCache {
 
     private var writesSinceEvictCheck = 0
 
+    /** עולה כשממוזערת הוחלפה (תיקון EXIF) כדי שהממשק יטען מחדש. */
+    var version by mutableIntStateOf(0)
+
     fun dir(ctx: android.content.Context) =
         File(ctx.filesDir, "enc-thumb-cache").apply { mkdirs() }
 
@@ -363,9 +366,10 @@ private fun EncImage(
 ) {
     val context = LocalContext.current
     val cacheKey = "${item.file.id}-$kind"
+    val cacheVersion = EncThumbCache.version
     val bitmap by produceState<Bitmap?>(
         synchronized(EncThumbCache.memory) { EncThumbCache.memory[cacheKey] },
-        cacheKey
+        cacheKey, cacheVersion
     ) {
         if (value == null) value = EncThumbCache.load(context, item, kind)
     }
@@ -382,7 +386,7 @@ private fun EncImage(
                 EncThumbCache.memory["${item.file.id}-$it"]
             }
         },
-        cacheKey
+        cacheKey, cacheVersion
     ) {
         if (value == null && placeholderKind != null) {
             value = EncThumbCache.cached(context, item, placeholderKind)
@@ -1111,6 +1115,71 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
         return true
     }
 
+    /**
+     * תיקון חד-פעמי לממוזערות שנוצרו לפני 1.20.1 בלי סיבוב EXIF:
+     * תמונות מאונכות הוצגו על הצד. לכל קובץ ישן שטרם נבדק בטלפון
+     * הזה מורידים מקור, ואם יש כיוון EXIF מייצרים ממוזערות מחדש
+     * ומחליפים בשרת. רק עם הרשאת הורדה+העלאה; חבר צפייה-בלבד
+     * יראה תיקון אחרי שהבעלים יפתח את הגלריה. רץ ברקע, לא חוסם.
+     */
+    fun repairOldThumbs(items: List<PhotoItem>) {
+        // קבצים שהועלו אחרי התיקון כבר נכונים; לא מורידים אותם.
+        val cutoff = 1798142400000L // 2026-12-24 22:00 IST, לפני 1.20.1
+        val candidates = items.filter {
+            (it.file.uploadedAt == 0L || it.file.uploadedAt < cutoff) &&
+                it.album.canUpload && it.album.canDownload &&
+                EncryptedSession.albumKeys.containsKey(it.album.id)
+        }
+        if (candidates.isEmpty()) return
+        scope.launch {
+            val prefsFile = java.io.File(
+                context.filesDir, "exif-thumb-checked.txt")
+            val checked = withContext(Dispatchers.IO) {
+                if (prefsFile.exists()) prefsFile.readLines()
+                    .filter { it.isNotBlank() }.toMutableSet()
+                else mutableSetOf()
+            }
+            var repaired = 0
+            for (item in candidates) {
+                if (item.file.id in checked) continue
+                val key = EncryptedSession.albumKeys[item.album.id]
+                    ?: continue
+                val done = runCatching {
+                    val original = EncryptedApi.downloadDecrypted(
+                        context, item.file, key, "original")
+                    val orientation = withContext(Dispatchers.Default) {
+                        exifOrientation(original)
+                    }
+                    if (orientation !=
+                        android.media.ExifInterface.ORIENTATION_NORMAL &&
+                        orientation !=
+                        android.media.ExifInterface.ORIENTATION_UNDEFINED
+                    ) {
+                        val (thumbs, _, _) = withContext(
+                            Dispatchers.Default) {
+                            makeEncryptedThumbs(original)
+                        }
+                        if (thumbs.isNotEmpty()) {
+                            EncryptedApi.replaceThumbs(
+                                context, item.file, key, thumbs)
+                            EncThumbCache.evict(context, item.file.id)
+                            repaired++
+                        }
+                    }
+                }.isSuccess
+                if (done) {
+                    checked.add(item.file.id)
+                    withContext(Dispatchers.IO) {
+                        runCatching {
+                            prefsFile.appendText(item.file.id + "\n")
+                        }
+                    }
+                }
+            }
+            if (repaired > 0) EncThumbCache.version++
+        }
+    }
+
     fun loadAll() {
         loading = true; error = null
         scope.launch {
@@ -1165,6 +1234,11 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                     runCatching { loadAlbumFiles(album) }
                 }
                 error = null
+                repairOldThumbs(list.flatMap { album ->
+                    (filesByAlbum[album.id] ?: emptyList()).map {
+                        PhotoItem(it, album)
+                    }
+                })
                 // גיבוי אוטומטי: חיבור/רענון מיפוי ומפתחות כשהגלריה
                 // פתוחה, ואז סריקת השלמה ברקע.
                 if (Backup.isEnabled(context)) {
@@ -2420,7 +2494,7 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                 }
                                 SettingsPage.About -> item {
                                     SettingsGroup("אודות", topPadding = 8.dp) {
-                                        SettingsRow("גרסה", "1.20.0")
+                                        SettingsRow("גרסה", "1.20.1")
                                     }
                                 }
                             }
@@ -3044,6 +3118,11 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                             val freshPriv = albums.first {
                                 it.id == priv.id }
                             loadAlbumFiles(freshPriv)
+                            repairOldThumbs(
+                                (filesByAlbum[freshPriv.id]
+                                    ?: emptyList()).map {
+                                    PhotoItem(it, freshPriv)
+                                })
                             busy = null
                             val pending = pendingPrivateItems
                             pendingPrivateItems = emptyList()
