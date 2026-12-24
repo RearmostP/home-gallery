@@ -23,3 +23,13 @@ FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero General Public
 License for more details.
 
 The full license text is in the LICENSE file.
+
+## AI authorship
+
+🤖 All of the code in this project was written by AI.
+
+The code was written by **Noa (נועה)**, RearmostP's personal AI assistant.
+RearmostP conceived the project, set its direction and architecture, tested
+the results on his own hardware and phones, and decided what went in and what
+did not. Noa wrote the code, ran the tests, documented the system, and pushed
+the commits. 😉
