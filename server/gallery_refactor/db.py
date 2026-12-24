@@ -867,8 +867,14 @@ class GalleryDB:
         return dict(row) if row else None
 
     def list_files(self, album_id: str) -> list[dict]:
+        # Only files whose thumb200 already arrived: a file row is
+        # created before its blobs upload, and showing it meanwhile
+        # gives broken placeholders in the grid. It appears as soon
+        # as the small thumbnail lands (uploaded first by the app).
         rows = self.conn.execute(
             "SELECT * FROM files WHERE album_id=? AND deleted_at IS NULL"
+            " AND EXISTS (SELECT 1 FROM blobs WHERE blobs.file_id=files.id"
+            " AND blobs.kind='thumb200')"
             " ORDER BY created_at", (album_id,)).fetchall()
         return [dict(r) for r in rows]
 

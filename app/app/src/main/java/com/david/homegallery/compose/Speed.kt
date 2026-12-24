@@ -444,7 +444,10 @@ class UploadWorker(ctx: Context, params: WorkerParameters) :
         val failures = AtomicInteger(0)
         val deferredBackup = AtomicInteger(0)
         coroutineScope {
-            val semaphore = Semaphore(3)
+            // 2 parallel, not 3: on a weak relay link three large
+            // originals at once truncate each other (422/timeout)
+            // and every retry re-sends megabytes.
+            val semaphore = Semaphore(2)
             dirs.map { dir ->
                 async {
                     semaphore.withPermit {

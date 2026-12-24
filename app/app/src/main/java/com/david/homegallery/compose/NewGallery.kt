@@ -1346,6 +1346,18 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
         }
     }
 
+    // While a long backup/upload is running, refresh quietly every
+    // few seconds so finished photos appear one by one instead of
+    // only when the whole queue drains (which can take an hour).
+    LaunchedEffect(uploadWasRunning, unlocked) {
+        if (uploadWasRunning && unlocked) {
+            while (true) {
+                delay(8000)
+                quietRefreshAll()
+            }
+        }
+    }
+
     fun unlockWith(master: ByteArray, pass: String?) {
         EncryptedSession.masterKey = master
         unlocked = true; password = ""

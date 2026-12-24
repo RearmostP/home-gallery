@@ -688,8 +688,12 @@ def make_handler(app: App):
                         existing = app.db.find_file_by_client_upload(
                             path[1], cuid)
                         if existing is not None:
-                            return self.send_json(
-                                200, {"file": public(existing)})
+                            return self.send_json(200, {
+                                "file": public(existing),
+                                "blob_kinds": [b["kind"] for b in
+                                               app.db.list_blobs(
+                                                   existing["id"])],
+                            })
                     record, created = app.db.create_file_idempotent(
                         path[1], user["id"], int(body["size_encrypted"]),
                         body["sha256"], b64d(body["wrapped_file_key"]),
