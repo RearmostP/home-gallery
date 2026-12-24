@@ -1042,6 +1042,75 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
      * ומטמון. אם השרת לא זמין והמטמון הוצג — נשארים על המטמון
      * בלי מסך שגיאה.
      */
+    /**
+     * חיבור גיבוי אוטומטי (1.20.0): לכל תיקיית טלפון שנבחרה מוצאים
+     * או יוצרים אלבום יעד כשהגלריה פתוחה — מצלמה לגלריה הכללית,
+     * אחרות לאלבום רגיל בשמן בבעלות המשתמש — ושומרים מיפוי +
+     * מפתח אלבום עטוף ב-Keystore, כדי שהסריקה וההצפנה ירוצו ברקע
+     * גם כשהגלריה נעולה. פרטי ומועדפים אינם יעדים.
+     */
+    suspend fun provisionAutoBackup(): Boolean {
+        if (!Backup.isEnabled(context)) return false
+        if (EncryptedSession.masterKey == null) return false
+        val selected = Backup.selectedBuckets(context)
+        if (selected.isEmpty()) {
+            Backup.saveTargets(context, emptyList())
+            return true
+        }
+        val buckets = withContext(Dispatchers.IO) {
+            Backup.listBuckets(context)
+        }.filter { it.id in selected }
+        if (buckets.isEmpty()) return false
+        val myId = Account.info(context)?.userId
+        val targets = mutableListOf<BackupTarget>()
+        for (bucket in buckets) {
+            val album = if (bucket.isCamera) {
+                albums.firstOrNull { it.kind == "main" }
+                    ?: return false
+            } else {
+                val name = backupAlbumName(bucket.name)
+                albums.firstOrNull {
+                    it.kind == "regular" && it.ownerId == myId &&
+                        it.displayName == name
+                } ?: run {
+                    val master = EncryptedSession.masterKey
+                        ?: return false
+                    val albumKey = EncryptedCrypto.randomKey()
+                    val meta = EncryptedCrypto.encrypt(albumKey,
+                        JSONObject().put("name", name)
+                            .put("sort_new_first", true)
+                            .toString().toByteArray(Charsets.UTF_8))
+                    val wrapped = EncryptedCrypto.encrypt(master, albumKey)
+                    val id = EncryptedApi.createRegularAlbum(
+                        context, meta, wrapped)
+                    EncryptedSession.albumKeys[id] = albumKey
+                    val created = EncAlbum(
+                        id = id, kind = "regular", encryptedMeta = meta,
+                        wrappedKey = wrapped, canUpload = true,
+                        canDownload = true, displayName = name,
+                        ownerId = myId ?: "")
+                    albums = albums + created
+                    filesByAlbum = filesByAlbum + (id to emptyList())
+                    created
+                }
+            }
+            val key = EncryptedSession.albumKeys[album.id] ?: return false
+            AutoBackupKeys.store(context, album.id, key)
+            targets += BackupTarget(
+                bucketId = bucket.id,
+                folderName = bucket.name,
+                albumId = album.id,
+                albumName = if (bucket.isCamera) "גלריה כללית"
+                    else album.displayName,
+                wrappedKeyHash = album.wrappedKey?.let {
+                    EncryptedCrypto.sha256Hex(it)
+                } ?: ""
+            )
+        }
+        Backup.saveTargets(context, targets)
+        return true
+    }
+
     fun loadAll() {
         loading = true; error = null
         scope.launch {
@@ -1096,6 +1165,12 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                     runCatching { loadAlbumFiles(album) }
                 }
                 error = null
+                // גיבוי אוטומטי: חיבור/רענון מיפוי ומפתחות כשהגלריה
+                // פתוחה, ואז סריקת השלמה ברקע.
+                if (Backup.isEnabled(context)) {
+                    runCatching { provisionAutoBackup() }
+                    BackupScheduler.catchUp(context)
+                }
                 runCatching {
                     GalleryListCache.save(context, albums, filesByAlbum)
                 }
@@ -2295,7 +2370,13 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                     }
                                 }
                                 SettingsPage.Backup -> item {
-                                    SettingsGroup("גיבוי ושחזור",
+                                    AutoBackupSection(
+                                        provision = {
+                                            provisionAutoBackup()
+                                        },
+                                        onToast = { showToast(it) }
+                                    )
+                                    SettingsGroup("העלאה ושחזור",
                                         topPadding = 8.dp) {
                                         SettingsRow(
                                             "העלאת קבצים מרובים (ZIP)",
@@ -2339,7 +2420,7 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                 }
                                 SettingsPage.About -> item {
                                     SettingsGroup("אודות", topPadding = 8.dp) {
-                                        SettingsRow("גרסה", "1.19.0")
+                                        SettingsRow("גרסה", "1.20.0")
                                     }
                                 }
                             }

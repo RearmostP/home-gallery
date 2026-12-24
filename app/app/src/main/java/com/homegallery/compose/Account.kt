@@ -119,6 +119,8 @@ object Account {
 
     /** יציאה מלאה מהחשבון בטלפון. בחזרה בוחרים משתמש וסיסמה. */
     fun signOut(ctx: Context) {
+        // גיבוי אוטומטי שייך לחשבון: מכבים ומוחקים מפתחות שמורים.
+        Backup.clearForSignOut(ctx)
         val e = prefs(ctx).edit()
         listOf(
             "account_id", "account_first", "account_last",
