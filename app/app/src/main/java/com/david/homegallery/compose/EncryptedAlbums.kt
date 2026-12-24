@@ -163,11 +163,80 @@ object EncryptedCrypto {
     fun sha256Hex(data: ByteArray): String =
         MessageDigest.getInstance("SHA-256").digest(data)
             .joinToString("") { "%02x".format(it) }
+
+    // -- שיתוף אלבום: sealed box למפתח הציבורי של החבר ----------
+    // פורמט: "HGS1" || ephemeralPublic(32) || AES-GCM(key, albumKey),
+    // key = HKDF-SHA256(X25519(ephemeral, recipient), salt =
+    // ephemeralPublic || recipientPublic, info קבוע). הקידומת
+    // מבדילה מעטיפת הבעלים (AES ב-masterKey, בלי קידומת).
+    private val SEAL_MAGIC = byteArrayOf(
+        'H'.code.toByte(), 'G'.code.toByte(),
+        'S'.code.toByte(), '1'.code.toByte())
+
+    fun isSealed(wrapped: ByteArray): Boolean =
+        wrapped.size > SEAL_MAGIC.size + 32 &&
+            wrapped.copyOfRange(0, SEAL_MAGIC.size)
+                .contentEquals(SEAL_MAGIC)
+
+    private fun hkdfSha256(
+        ikm: ByteArray, salt: ByteArray, info: ByteArray
+    ): ByteArray {
+        fun hmac(key: ByteArray, data: ByteArray): ByteArray {
+            val mac = javax.crypto.Mac.getInstance("HmacSHA256")
+            mac.init(SecretKeySpec(key, "HmacSHA256"))
+            return mac.doFinal(data)
+        }
+        val prk = hmac(salt, ikm)
+        return hmac(prk, info + byteArrayOf(1))
+    }
+
+    private fun sealKey(
+        shared: ByteArray, ephPublic: ByteArray, recipientPublic: ByteArray
+    ): ByteArray = hkdfSha256(
+        shared, ephPublic + recipientPublic,
+        "home-gallery album share v1".toByteArray(Charsets.UTF_8))
+
+    fun sealAlbumKey(
+        albumKey: ByteArray, recipientPublic: ByteArray
+    ): ByteArray {
+        val ephPrivate = randomKey()
+        try {
+            val ephPublic = X25519.publicKey(ephPrivate)
+            val shared = X25519.sharedSecret(ephPrivate, recipientPublic)
+            try {
+                val key = sealKey(shared, ephPublic, recipientPublic)
+                try {
+                    return SEAL_MAGIC + ephPublic + encrypt(key, albumKey)
+                } finally { key.fill(0) }
+            } finally { shared.fill(0) }
+        } finally { ephPrivate.fill(0) }
+    }
+
+    fun unsealAlbumKey(
+        wrapped: ByteArray, privateKey: ByteArray, ownPublic: ByteArray
+    ): ByteArray {
+        require(isSealed(wrapped)) { "not a sealed album key" }
+        val ephPublic = wrapped.copyOfRange(
+            SEAL_MAGIC.size, SEAL_MAGIC.size + 32)
+        val shared = X25519.sharedSecret(privateKey, ephPublic)
+        try {
+            val key = sealKey(shared, ephPublic, ownPublic)
+            try {
+                return decrypt(
+                    key, wrapped.copyOfRange(
+                        SEAL_MAGIC.size + 32, wrapped.size))
+            } finally { key.fill(0) }
+        } finally { shared.fill(0) }
+    }
 }
 
 /** מפתחות בזיכרון בלבד. שום דבר כאן לא נכתב לדיסק. */
 object EncryptedSession {
     var masterKey: ByteArray? = null
+    // מפתח הזהות הפרטי, לפתיחת אלבומים ששותפו איתי. נטען
+    // מהשרת עטוף ב-masterKey ונפתח בזיכרון בלבד.
+    var identityPrivateKey: ByteArray? = null
+    var identityPublicKey: ByteArray? = null
     val albumKeys = mutableMapOf<String, ByteArray>()
 
     fun lockAlbum(albumId: String) {
@@ -177,6 +246,9 @@ object EncryptedSession {
     fun lockAll() {
         masterKey?.fill(0)
         masterKey = null
+        identityPrivateKey?.fill(0)
+        identityPrivateKey = null
+        identityPublicKey = null
         albumKeys.values.forEach { it.fill(0) }
         albumKeys.clear()
     }
@@ -201,7 +273,13 @@ data class EncAlbum(
 
 data class EncMember(
     val userId: String, val name: String,
-    val canUpload: Boolean, val canDownload: Boolean
+    val canUpload: Boolean, val canDownload: Boolean,
+    val fingerprint: String = ""
+)
+
+data class EncUser(
+    val userId: String, val name: String,
+    val publicKey: ByteArray, val fingerprint: String = ""
 )
 
 data class EncFile(
@@ -504,9 +582,131 @@ object EncryptedApi {
                 name = (m.optString("first_name") + " " +
                     m.optString("last_name")).trim(),
                 canUpload = m.optInt("can_upload") == 1,
-                canDownload = m.optInt("can_download") == 1
+                canDownload = m.optInt("can_download") == 1,
+                fingerprint = m.optString("fingerprint")
             )
         }
+    }
+
+    /** כל המשתמשים בשרת, לשיתוף לפי שם. מפתחות ציבוריים בלבד. */
+    suspend fun directoryUsers(ctx: Context): List<EncUser> {
+        val o = requestJson(ctx, "GET", "/users", null)
+        val arr = o.optJSONArray("users") ?: return emptyList()
+        return (0 until arr.length()).mapNotNull { i ->
+            val u = arr.getJSONObject(i)
+            val pub = b64d(u.optString("public_key")) ?: return@mapNotNull null
+            if (pub.size != 32) return@mapNotNull null
+            EncUser(
+                userId = u.optString("id"),
+                name = (u.optString("first_name") + " " +
+                    u.optString("last_name")).trim(),
+                publicKey = pub,
+                fingerprint = u.optString("fingerprint"))
+        }.filter { it.userId.isNotBlank() }
+    }
+
+    /**
+     * מפתח הזהות הפרטי שלי, לפתיחת אלבומים ששותפו איתי.
+     * השרת מחזיר אותו עטוף ב-masterKey; הפתיחה כאן בזיכרון.
+     */
+    suspend fun identityPrivateKey(ctx: Context): ByteArray? {
+        EncryptedSession.identityPrivateKey?.let { return it }
+        val master = EncryptedSession.masterKey ?: return null
+        val o = requestJson(ctx, "GET", "/identity", null)
+        val wrapped = b64d(o.optString("identity_wrapped")) ?: return null
+        val priv = withContext(Dispatchers.Default) {
+            EncryptedCrypto.decrypt(master, wrapped)
+        }
+        EncryptedSession.identityPrivateKey = priv
+        EncryptedSession.identityPublicKey =
+            b64d(o.optString("public_key"))
+                ?: X25519.publicKey(priv)
+        return priv
+    }
+
+    /** שיתוף/עדכון הרשאות: albumKey נחתם למפתח הציבורי של החבר. */
+    suspend fun shareAlbum(
+        ctx: Context, albumId: String, albumKey: ByteArray,
+        user: EncUser, canUpload: Boolean, canDownload: Boolean
+    ) {
+        val sealed = withContext(Dispatchers.Default) {
+            EncryptedCrypto.sealAlbumKey(albumKey, user.publicKey)
+        }
+        requestJson(ctx, "POST", "/albums/$albumId/members", JSONObject()
+            .put("user_id", user.userId)
+            .put("wrapped_album_key", b64(sealed))
+            .put("can_upload", canUpload)
+            .put("can_download", canDownload))
+    }
+
+    /**
+     * הסרת חבר עם החלפת מפתח אלבום: albumKey חדש, כל fileKey
+     * נעטף מחדש (התמונות עצמן לא מוצפנות מחדש), עטיפות חדשות
+     * לבעלים ולחברים שנשארו, והכול בבקשה אטומית אחת לשרת.
+     * מחזיר את המפתח החדש. תמונות שהחבר כבר הוריד נשארות אצלו.
+     */
+    suspend fun removeMemberWithRotation(
+        ctx: Context, album: EncAlbum, oldAlbumKey: ByteArray,
+        removeUserId: String, albumMetaPlain: ByteArray
+    ): ByteArray {
+        val master = EncryptedSession.masterKey
+            ?: throw RuntimeException("locked")
+        val myId = Account.info(ctx)?.userId
+            ?: throw RuntimeException("no account")
+        var lastError: Exception? = null
+        repeat(2) {
+            try {
+                val members = members(ctx, album.id)
+                val users = directoryUsers(ctx).associateBy { it.userId }
+                val remaining = members.filter {
+                    it.userId != removeUserId && it.userId != myId
+                }
+                val active = files(ctx, album.id, album.kind)
+                val trashed = trash(ctx, includePrivate = false)
+                    .filter { it.albumId == album.id }
+                val allFiles = (active + trashed)
+                    .distinctBy { it.id }
+                val newKey = EncryptedCrypto.randomKey()
+                val body = withContext(Dispatchers.Default) {
+                    val memberArr = org.json.JSONArray()
+                    for (m in remaining) {
+                        val pub = users[m.userId]?.publicKey
+                            ?: throw RuntimeException(
+                                "חסר מפתח ציבורי של חבר")
+                        memberArr.put(JSONObject()
+                            .put("user_id", m.userId)
+                            .put("wrapped_album_key", b64(
+                                EncryptedCrypto.sealAlbumKey(newKey, pub))))
+                    }
+                    val fileArr = org.json.JSONArray()
+                    for (f in allFiles) {
+                        val fileKey = EncryptedCrypto.decrypt(
+                            oldAlbumKey, f.wrappedFileKey)
+                        try {
+                            fileArr.put(JSONObject()
+                                .put("file_id", f.id)
+                                .put("wrapped_file_key", b64(
+                                    EncryptedCrypto.encrypt(
+                                        newKey, fileKey))))
+                        } finally { fileKey.fill(0) }
+                    }
+                    JSONObject()
+                        .put("remove_user_id", removeUserId)
+                        .put("wrapped_album_key", b64(
+                            EncryptedCrypto.encrypt(master, newKey)))
+                        .put("encrypted_meta", b64(
+                            EncryptedCrypto.encrypt(
+                                newKey, albumMetaPlain)))
+                        .put("members", memberArr)
+                        .put("files", fileArr)
+                }
+                requestJson(ctx, "POST", "/albums/${album.id}/rotate", body)
+                return newKey
+            } catch (e: Exception) {
+                lastError = e
+            }
+        }
+        throw lastError ?: RuntimeException("rotation failed")
     }
 
     suspend fun trash(ctx: Context, includePrivate: Boolean): List<EncFile> {

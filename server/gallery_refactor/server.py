@@ -294,6 +294,19 @@ def make_handler(app: App):
                     safe = {k: user[k] for k in (
                         "id", "first_name", "last_name", "fingerprint")}
                     return self.send_json(200, {"user": safe})
+                if path == ["identity"]:
+                    # The signed-in user's own X25519 private key,
+                    # wrapped by their masterKey. The phone opens it
+                    # locally to unseal shared album keys; the server
+                    # cannot open it. Gallery client only.
+                    self.need_gallery()
+                    wrapped = app.db.get_identity_wrapped(user["id"])
+                    if wrapped is None:
+                        return self.send_json(
+                            404, {"error": "no identity key"})
+                    return self.send_json(200, {
+                        "identity_wrapped": b64e(wrapped),
+                        "public_key": b64e(user["public_key"])})
                 if path == ["albums"]:
                     albums = app.db.list_albums_for_user(user["id"])
                     if self.client == "ai":
@@ -333,8 +346,14 @@ def make_handler(app: App):
                     record = app.db.get_file(path[1])
                     if record is None:
                         return self.send_json(404, {"error": "file not found"})
+                    # Viewing (thumbnails) needs view; only the
+                    # original is a download. A view-only member
+                    # still sees the album, just cannot take the
+                    # full photo out.
                     require(app.db, self.client, user["id"],
-                            record["album_id"], "download")
+                            record["album_id"],
+                            "download" if path[3] == "original"
+                            else "view")
                     blob = app.db.get_blob(path[1], path[3])
                     if blob is None:
                         return self.send_json(404, {"error": "blob not found"})
@@ -606,11 +625,55 @@ def make_handler(app: App):
                 if len(path) == 3 and path[0] == "albums" and path[2] == "members":
                     self.need_gallery()
                     require(app.db, self.client, user["id"], path[1], "share")
+                    member_id = body.get("user_id")
+                    if not isinstance(member_id, str) or not member_id:
+                        raise ValueError("user_id required")
+                    if member_id == user["id"]:
+                        raise ValueError(
+                            "the owner is already a member; owner "
+                            "permissions cannot be changed")
+                    if app.db.get_user(member_id) is None:
+                        return self.send_json(
+                            404, {"error": "user not found"})
+                    wrapped = b64d(body.get("wrapped_album_key"))
+                    if not wrapped:
+                        raise ValueError(
+                            "wrapped_album_key required: the album key "
+                            "sealed to the member's public key")
                     member = app.db.add_member(
-                        path[1], body["user_id"], user["id"],
-                        b64d(body.get("wrapped_album_key")),
-                        bool(body.get("can_upload")), bool(body.get("can_download", True)))
+                        path[1], member_id, user["id"], wrapped,
+                        bool(body.get("can_upload")),
+                        bool(body.get("can_download", True)))
                     return self.send_json(201, {"member": public(member)})
+                if len(path) == 3 and path[0] == "albums" and path[2] == "rotate":
+                    # Removing a member for real: fresh albumKey,
+                    # every fileKey re-wrapped on the phone, sealed
+                    # wraps for the remaining members, all atomic.
+                    self.need_gallery()
+                    require(app.db, self.client, user["id"], path[1], "share")
+                    def wrap_map(raw, key):
+                        if not isinstance(raw, list):
+                            raise ValueError(f"{key} must be a list")
+                        out = {}
+                        for item in raw:
+                            if not isinstance(item, dict):
+                                raise ValueError(f"{key} items must be objects")
+                            ident = item.get("user_id") or item.get("file_id")
+                            wrap = b64d(item.get("wrapped_album_key")
+                                        or item.get("wrapped_file_key"))
+                            if not isinstance(ident, str) or not ident or not wrap:
+                                raise ValueError(
+                                    f"{key} item needs an id and a wrap")
+                            out[ident] = wrap
+                        return out
+                    app.db.rotate_album_key(
+                        path[1], user["id"],
+                        body.get("remove_user_id") or "",
+                        b64d(body.get("wrapped_album_key")) or b"",
+                        b64d(body.get("encrypted_meta")),
+                        wrap_map(body.get("members"), "members"),
+                        wrap_map(body.get("files"), "files"))
+                    return self.send_json(200, {"ok": True})
                 if len(path) == 3 and path[0] == "albums" and path[2] == "files":
                     require(app.db, self.client, user["id"], path[1], "upload")
                     # Idempotent upload: with a client_upload_id, a

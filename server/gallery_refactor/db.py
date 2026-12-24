@@ -338,6 +338,12 @@ class GalleryDB:
             "identity_wrapped": identity[0],
         }
 
+    def get_identity_wrapped(self, user_id: str) -> bytes | None:
+        row = self.conn.execute(
+            "SELECT wrapped_private_key FROM identity_keys WHERE user_id=?",
+            (user_id,)).fetchone()
+        return row[0] if row else None
+
     def check_vault_proof(self, user_id: str, proof_hex: str) -> bool:
         """proof = HMAC-SHA256(masterKey, 'gallery-vault-proof-v1') hex.
         Only its SHA-256 is stored, so neither masterKey nor the
@@ -622,11 +628,12 @@ class GalleryDB:
         # added, at the DB layer too (the HTTP layer rejects earlier).
         # Re-adding/updating the owner themself stays allowed.
         album = self.get_album(album_id)
-        if (album is not None and album["kind"] in DEFAULT_ALBUM_KINDS
-                and user_id != album["owner_id"]):
+        if album is None:
+            raise ValueError("album not found")
+        if album["kind"] != "regular" and user_id != album["owner_id"]:
             raise DefaultAlbumError(
-                "default albums (main/favorites/private) are private "
-                "to the owner and cannot have members or be shared")
+                "only regular albums can be shared; main/favorites/"
+                "private are private to the owner")
         # View is the minimum permission; upload/download imply it.
         self.conn.execute(
             "INSERT INTO album_members(album_id, user_id, can_view, can_upload,"
@@ -644,15 +651,81 @@ class GalleryDB:
         # (The HTTP layer rejects every member change on default
         # albums; here a stray non-owner row could still be cleaned.)
         album = self.get_album(album_id)
-        if (album is not None and album["kind"] in DEFAULT_ALBUM_KINDS
-                and user_id == album["owner_id"]):
+        if album is not None and user_id == album["owner_id"]:
             raise DefaultAlbumError(
-                "the owner cannot be removed from a default album "
-                "(main/favorites/private)")
+                "the owner cannot be removed from their own album")
         self.conn.execute(
             "DELETE FROM album_members WHERE album_id=? AND user_id=?",
             (album_id, user_id))
         self.conn.commit()
+
+    def rotate_album_key(self, album_id: str, owner_id: str,
+                         remove_user_id: str,
+                         owner_wrapped: bytes,
+                         encrypted_meta: bytes | None,
+                         member_wraps: dict, file_wraps: dict) -> None:
+        """True revocation when a member is removed (2026-12-24).
+
+        The phone generated a fresh albumKey and re-wrapped every
+        fileKey (photos themselves are not re-encrypted), the album
+        meta, its own wrap and a sealed wrap per remaining member.
+        All of it lands in one transaction together with removing
+        the member, so the removed member's old albumKey opens
+        nothing the server still serves. Photos they already
+        downloaded stay downloaded -- nothing can recall those.
+        The wrap sets must cover exactly the remaining members and
+        exactly every file of the album (trash included), or the
+        whole rotation is refused.
+        """
+        album = self.get_album(album_id)
+        if album is None:
+            raise ValueError("album not found")
+        if album["kind"] != "regular":
+            raise DefaultAlbumError("only regular albums can be shared")
+        if album["owner_id"] != owner_id:
+            raise DefaultAlbumError("only the owner rotates the album key")
+        if remove_user_id == owner_id:
+            raise DefaultAlbumError(
+                "the owner cannot be removed from their own album")
+        if not owner_wrapped:
+            raise ValueError("wrapped_album_key required")
+        members = {r["user_id"] for r in self.conn.execute(
+            "SELECT user_id FROM album_members WHERE album_id=?",
+            (album_id,)).fetchall()}
+        if remove_user_id not in members:
+            raise ValueError("member not found")
+        remaining = members - {remove_user_id, owner_id}
+        if set(member_wraps) != remaining or not all(
+                member_wraps.values()):
+            raise ValueError(
+                "member wraps must cover exactly the remaining members")
+        file_ids = {r["id"] for r in self.conn.execute(
+            "SELECT id FROM files WHERE album_id=?",
+            (album_id,)).fetchall()}
+        if set(file_wraps) != file_ids or not all(file_wraps.values()):
+            raise ValueError(
+                "file wraps must cover exactly every file of the album")
+        with self.conn:
+            self.conn.execute(
+                "DELETE FROM album_members WHERE album_id=? AND user_id=?",
+                (album_id, remove_user_id))
+            self.conn.execute(
+                "UPDATE album_members SET wrapped_album_key=?"
+                " WHERE album_id=? AND user_id=?",
+                (owner_wrapped, album_id, owner_id))
+            for uid, wrap in member_wraps.items():
+                self.conn.execute(
+                    "UPDATE album_members SET wrapped_album_key=?"
+                    " WHERE album_id=? AND user_id=?",
+                    (wrap, album_id, uid))
+            for fid, wrap in file_wraps.items():
+                self.conn.execute(
+                    "UPDATE files SET wrapped_file_key=? WHERE id=?",
+                    (wrap, fid))
+            if encrypted_meta is not None:
+                self.conn.execute(
+                    "UPDATE albums SET encrypted_meta=? WHERE id=?",
+                    (encrypted_meta, album_id))
 
     # -- files / blobs ---------------------------------------------------
     def create_file(self, album_id: str, uploaded_by: str, size_encrypted: int,

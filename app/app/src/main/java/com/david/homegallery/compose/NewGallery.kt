@@ -102,6 +102,7 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -655,6 +656,7 @@ private fun NZoomPage(item: PhotoItem, onTap: () -> Unit,
 @Composable
 private fun NViewer(
     items: List<PhotoItem>, initial: Int, inTrash: Boolean,
+    myId: String?,
     isFavorite: (PhotoItem) -> Boolean,
     onClose: () -> Unit,
     onFavorite: (PhotoItem) -> Unit,
@@ -721,23 +723,46 @@ private fun NViewer(
                                     text = { Text("מחק סופית", color = NDanger) },
                                     onClick = { menu = false; onPermanent(item) })
                             } else {
-                                DropdownMenuItem(text = {
-                                    Text(if (isFavorite(item) ||
-                                        item.album.kind == "favorites")
-                                        "הסר ממועדפים" else "הוסף למועדפים",
-                                        color = NTxt)
-                                }, onClick = { menu = false; onFavorite(item) })
-                                DropdownMenuItem(text = {
-                                    Text(if (item.album.kind == "private")
-                                        "הוצא מהאלבום הפרטי"
-                                        else "העבר לאלבום הפרטי", color = NTxt)
-                                }, onClick = { menu = false; onPrivate(item) })
-                                DropdownMenuItem(
-                                    text = { Text("הורד לטלפון", color = NTxt) },
-                                    onClick = { menu = false; onDownload(item) })
-                                DropdownMenuItem(text = {
-                                    Text("העבר לסל המיחזור", color = NDanger)
-                                }, onClick = { menu = false; onTrash(item) })
+                                val isOwner = item.album.ownerId == myId
+                                if (item.album.canDownload ||
+                                    item.album.kind == "favorites" ||
+                                    isFavorite(item)) {
+                                    DropdownMenuItem(text = {
+                                        Text(if (isFavorite(item) ||
+                                            item.album.kind == "favorites")
+                                            "הסר ממועדפים" else "הוסף למועדפים",
+                                            color = NTxt)
+                                    }, onClick = {
+                                        menu = false; onFavorite(item)
+                                    })
+                                }
+                                if (isOwner) {
+                                    DropdownMenuItem(text = {
+                                        Text(if (item.album.kind == "private")
+                                            "הוצא מהאלבום הפרטי"
+                                            else "העבר לאלבום הפרטי",
+                                            color = NTxt)
+                                    }, onClick = {
+                                        menu = false; onPrivate(item)
+                                    })
+                                }
+                                if (item.album.canDownload) {
+                                    DropdownMenuItem(
+                                        text = {
+                                            Text("הורד לטלפון", color = NTxt)
+                                        },
+                                        onClick = {
+                                            menu = false; onDownload(item)
+                                        })
+                                }
+                                if (isOwner) {
+                                    DropdownMenuItem(text = {
+                                        Text("העבר לסל המיחזור",
+                                            color = NDanger)
+                                    }, onClick = {
+                                        menu = false; onTrash(item)
+                                    })
+                                }
                             }
                         }
                     }
@@ -955,13 +980,31 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
         list: List<EncAlbum>, allowSetup: Boolean
     ): Boolean {
         val master = EncryptedSession.masterKey ?: return false
+        val myId = Account.info(context)?.userId
         var failed = false
         for (album in list) {
             album.displayName = encryptedAlbumTitle(album.kind)
             if (album.kind == "private") continue
             if (album.wrappedKey == null && !allowSetup) continue
+            // אלבום של מישהו אחר בלי מפתח עטוף אליי: לא ממציאים
+            // מפתח חדש לאלבום לא שלי.
+            if (album.wrappedKey == null && album.ownerId != myId) {
+                failed = true; continue
+            }
             val opened = runCatching {
-                val key = if (album.wrappedKey != null) {
+                val key = if (album.wrappedKey != null &&
+                    EncryptedCrypto.isSealed(album.wrappedKey)) {
+                    // אלבום ששותף איתי: המפתח חתום למפתח הציבורי
+                    // שלי, ונפתח במפתח הזהות הפרטי מהכספת.
+                    val priv = EncryptedApi.identityPrivateKey(context)
+                        ?: throw RuntimeException("no identity key")
+                    val pub = EncryptedSession.identityPublicKey
+                        ?: X25519.publicKey(priv)
+                    withContext(Dispatchers.Default) {
+                        EncryptedCrypto.unsealAlbumKey(
+                            album.wrappedKey, priv, pub)
+                    }
+                } else if (album.wrappedKey != null) {
                     withContext(Dispatchers.Default) {
                         EncryptedCrypto.decrypt(master, album.wrappedKey)
                     }
@@ -1255,9 +1298,7 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
     )
 
     /** מועדף: copy לשרת עם מטא חדש, או trash להסרה. מרובה בבקשה. */
-    fun toggleFavorites(items: List<PhotoItem>) {
-        selected = emptySet()
-        if (items.isEmpty()) return
+    fun toggleFavoritesAllowed(items: List<PhotoItem>) {
         val fav = albums.firstOrNull { it.kind == "favorites" } ?: return
         val favFiles = filesByAlbum[fav.id] ?: emptyList()
         // כל פריט: או שהוא עצמו במועדפים, או שיש לו עותק שם,
@@ -1350,12 +1391,25 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
         }
     }
 
-    fun toggleFavorite(item: PhotoItem) = toggleFavorites(listOf(item))
-
     /** לפרטי/מהפרטי: move עם rewrap בלבד, בלי הורדה/העלאה. */
-    fun movePrivate(items: List<PhotoItem>) {
+    fun toggleFavorites(items: List<PhotoItem>) {
         selected = emptySet()
         if (items.isEmpty()) return
+        // עותק למועדפים דורש הרשאת הורדה מהאלבום המקורי.
+        val allowed = items.filter {
+            it.album.kind == "favorites" || it.album.canDownload ||
+                it.file.id in favoriteSourceIds
+        }
+        if (allowed.size < items.size) {
+            showToast("אין הרשאת הורדה מהאלבום המשותף")
+            if (allowed.isEmpty()) return
+        }
+        return toggleFavoritesAllowed(allowed)
+    }
+
+    fun toggleFavorite(item: PhotoItem) = toggleFavorites(listOf(item))
+
+    fun movePrivateOwn(items: List<PhotoItem>) {
         val priv = albums.firstOrNull { it.kind == "private" } ?: return
         val toPrivate = items.filter { it.album.kind != "private" }
         val fromPrivate = items.filter { it.album.kind == "private" }
@@ -1407,9 +1461,20 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
     }
 
     /** מחיקה לסל: בקשה מרובה אחת, יציאה מיידית מהבחירה. */
-    fun trashItemsAction(items: List<PhotoItem>) {
+    fun movePrivate(items: List<PhotoItem>) {
         selected = emptySet()
         if (items.isEmpty()) return
+        // העברה מוחקת מהמקור: בעלים בלבד.
+        val myId = Account.info(context)?.userId
+        val own = items.filter { it.album.ownerId == myId }
+        if (own.size < items.size) {
+            showToast("רק בעל האלבום יכול להעביר ממנו תמונות")
+            if (own.isEmpty()) return
+        }
+        return movePrivateOwn(own)
+    }
+
+    fun trashOwnItems(items: List<PhotoItem>) {
         viewerOpen = false
         removeLocally(items)
         val affected = items.map { it.album.id }.toSet()
@@ -1448,6 +1513,19 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
     }
 
     /** שחזור מרובה מהסל: אופטימי מיד, בקשות ברקע. */
+    fun trashItemsAction(items: List<PhotoItem>) {
+        selected = emptySet()
+        if (items.isEmpty()) return
+        // מחיקה היא של בעל האלבום בלבד, גם באלבום משותף.
+        val myId = Account.info(context)?.userId
+        val own = items.filter { it.album.ownerId == myId }
+        if (own.size < items.size) {
+            showToast("רק בעל האלבום יכול למחוק ממנו תמונות")
+            if (own.isEmpty()) return
+        }
+        return trashOwnItems(own)
+    }
+
     fun restoreItems(items: List<PhotoItem>) {
         selected = emptySet()
         if (items.isEmpty()) return
@@ -1496,6 +1574,10 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
     fun permanentItem(item: PhotoItem) = permanentItems(listOf(item))
 
     fun downloadItem(item: PhotoItem) {
+        if (!item.album.canDownload) {
+            showToast("אין הרשאת הורדה מהאלבום הזה")
+            return
+        }
         scope.launch {
             try {
                 val key = EncryptedSession.albumKeys[item.album.id]
@@ -1620,6 +1702,10 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
         }
     }
     fun startUpload(target: EncAlbum?) {
+        if (target != null && !target.canUpload) {
+            showToast("אין הרשאת העלאה לאלבום הזה")
+            return
+        }
         uploadTargetId = target?.id
         if (Build.VERSION.SDK_INT >= 33 &&
             androidx.core.content.ContextCompat.checkSelfPermission(
@@ -2248,7 +2334,7 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                 }
                                 SettingsPage.About -> item {
                                     SettingsGroup("אודות", topPadding = 8.dp) {
-                                        SettingsRow("גרסה", "1.18.2")
+                                        SettingsRow("גרסה", "1.19.0")
                                     }
                                 }
                             }
@@ -2305,7 +2391,8 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                             onPrivateTrash = {
                                 manageId = null; loadTrash(true)
                             },
-                            onToast = { showToast(it) }
+                            onToast = { showToast(it) },
+                            onSharingChanged = { loadAll() }
                         )
                     }
                     trashMode != null -> {
@@ -2648,15 +2735,25 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                 permanentItems(chosen)
                             }
                         } else {
-                            NNavItem(Icons.Outlined.FavoriteBorder,
-                                "מועדף", false) {
-                                toggleFavorites(chosen)
+                            val myId = Account.info(context)?.userId
+                            if (chosen.all {
+                                    it.album.canDownload ||
+                                        it.album.kind == "favorites" ||
+                                        it.file.id in favoriteSourceIds
+                                }) {
+                                NNavItem(Icons.Outlined.FavoriteBorder,
+                                    "מועדף", false) {
+                                    toggleFavorites(chosen)
+                                }
                             }
-                            NNavItem(Icons.Outlined.Lock, "לפרטי", false) {
-                                movePrivate(chosen)
+                            if (chosen.all { it.album.ownerId == myId }) {
+                                NNavItem(Icons.Outlined.Lock, "לפרטי",
+                                    false) { movePrivate(chosen) }
+                                NNavItem(Icons.Outlined.DeleteOutline,
+                                    "מחיקה", false) {
+                                    trashItemsAction(chosen)
+                                }
                             }
-                            NNavItem(Icons.Outlined.DeleteOutline,
-                                "מחיקה", false) { trashItemsAction(chosen) }
                         }
                         NNavItem(Icons.Outlined.Close, "ביטול", false) {
                             selected = emptySet()
@@ -2725,6 +2822,7 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                 scaleOut(tween(220), targetScale = 0.97f)) {
             key(viewerItems.map { it.file.id }.hashCode()) {
                 NViewer(viewerItems, viewerIndex, trashMode != null,
+                    myId = Account.info(context)?.userId,
                     isFavorite = { it.file.id in favoriteSourceIds },
                     onClose = { viewerOpen = false },
                     onFavorite = { toggleFavorite(it) },
@@ -3071,7 +3169,8 @@ private fun AlbumManage(
     onClearFavorites: () -> Unit,
     onLockPrivate: () -> Unit,
     onPrivateTrash: () -> Unit,
-    onToast: (String) -> Unit
+    onToast: (String) -> Unit,
+    onSharingChanged: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
@@ -3080,10 +3179,31 @@ private fun AlbumManage(
         mutableStateOf<List<EncMember>>(emptyList())
     }
     var confirmClear by remember { mutableStateOf(false) }
-    LaunchedEffect(album.id) {
+    val myId = Account.info(context)?.userId
+    val isOwner = album.ownerId == myId
+    val canShare = album.kind == "regular" && isOwner
+    var users by remember(album.id) {
+        mutableStateOf<List<EncUser>>(emptyList())
+    }
+    var shareOpen by remember { mutableStateOf(false) }
+    var editMember by remember { mutableStateOf<EncMember?>(null) }
+    var removeMember by remember { mutableStateOf<EncMember?>(null) }
+    var shareBusy by remember { mutableStateOf(false) }
+    var shareUser by remember { mutableStateOf<EncUser?>(null) }
+    var shareUpload by remember { mutableStateOf(false) }
+    var shareDownload by remember { mutableStateOf(true) }
+    suspend fun reloadMembers() {
         members = runCatching {
             EncryptedApi.members(context, album.id)
         }.getOrDefault(emptyList())
+    }
+    LaunchedEffect(album.id) {
+        reloadMembers()
+        if (canShare) {
+            users = runCatching {
+                EncryptedApi.directoryUsers(context)
+            }.getOrDefault(emptyList())
+        }
     }
     Column(Modifier.fillMaxSize()) {
         Row(Modifier.fillMaxWidth()
@@ -3099,7 +3219,7 @@ private fun AlbumManage(
             item {
                 SettingsGroup("פרטי אלבום", topPadding = 8.dp) {
                     SettingsBlock {
-                        if (album.kind == "regular") {
+                        if (album.kind == "regular" && isOwner) {
                             NField(name, { name = it }, "שם האלבום")
                             Spacer(Modifier.height(10.dp))
                             TextButton(enabled = name.isNotBlank() &&
@@ -3134,7 +3254,7 @@ private fun AlbumManage(
                                 Box(Modifier.clip(RoundedCornerShape(999.dp))
                                     .background(if (album.sortNewFirst == value)
                                         Color.White else Color(0xFF2E2E34))
-                                    .clickable {
+                                    .clickable(enabled = isOwner) {
                                         if (album.sortNewFirst != value) {
                                             onSaveMeta(album.copy(
                                                 sortNewFirst = value))
@@ -3157,7 +3277,7 @@ private fun AlbumManage(
                             } ?: items.first()
                             Box(Modifier.size(52.dp)
                                 .clip(RoundedCornerShape(12.dp))
-                                .clickable {
+                                .clickable(enabled = isOwner) {
                                     val idx = items.indexOf(cover)
                                     val next = items[(idx + 1) % items.size]
                                     onSaveMeta(album.copy(
@@ -3180,25 +3300,70 @@ private fun AlbumManage(
                     } else {
                         members.forEachIndexed { index, member ->
                             if (index > 0) SettingsDivider()
-                            SettingsRow(member.name, when {
-                                member.canUpload && member.canDownload ->
-                                    "צפייה, העלאה והורדה"
-                                member.canUpload -> "צפייה והעלאה"
-                                member.canDownload -> "צפייה והורדה"
-                                else -> "צפייה בלבד"
-                            })
+                            val isAlbumOwner = member.userId == album.ownerId
+                            SettingsRow(
+                                member.name +
+                                    if (isAlbumOwner) " (בעלים)" else "",
+                                when {
+                                    member.canUpload &&
+                                        member.canDownload ->
+                                        "צפייה, העלאה והורדה"
+                                    member.canUpload -> "צפייה והעלאה"
+                                    member.canDownload -> "צפייה והורדה"
+                                    else -> "צפייה בלבד"
+                                } + if (!isAlbumOwner &&
+                                    member.fingerprint.isNotBlank())
+                                    " · טביעת אצבע ${member.fingerprint}"
+                                else "") {
+                                if (canShare && !isAlbumOwner) {
+                                    TextButton(
+                                        enabled = !shareBusy,
+                                        onClick = {
+                                            shareUpload = member.canUpload
+                                            shareDownload =
+                                                member.canDownload
+                                            editMember = member
+                                        }) {
+                                        Text("הרשאות", color = NAccent)
+                                    }
+                                    TextButton(
+                                        enabled = !shareBusy,
+                                        onClick = {
+                                            removeMember = member
+                                        }) {
+                                        Text("הסר", color = NDanger)
+                                    }
+                                }
+                            }
                         }
-                        SettingsDivider()
-                        SettingsRow("הזמן חבר",
-                            "שיתוף מהאפליקציה יגיע בשלב הבא")
+                        if (canShare) {
+                            SettingsDivider()
+                            SettingsRow("הזמן חבר",
+                                "צפייה תמיד; העלאה והורדה לבחירתך") {
+                                TextButton(
+                                    enabled = !shareBusy,
+                                    onClick = { shareOpen = true }) {
+                                    Text("הזמן", color = NAccent)
+                                }
+                            }
+                        } else if (!isOwner) {
+                            SettingsDivider()
+                            SettingsRow("שיתוף",
+                                "רק בעל האלבום יכול לשתף ולהסיר חברים")
+                        }
                     }
                 }
             }
             item {
                 SettingsGroup("פעולות") {
-                    SettingsRow("הוסף תמונה", "") {
-                        TextButton(onClick = onAddPhoto) {
-                            Text("הוסף", color = NAccent)
+                    SettingsRow("הוסף תמונה",
+                        if (album.canUpload) ""
+                        else "אין לך הרשאת העלאה לאלבום הזה") {
+                        TextButton(onClick = onAddPhoto,
+                            enabled = album.canUpload) {
+                            Text("הוסף",
+                                color = if (album.canUpload) NAccent
+                                else NDim)
                         }
                     }
                     if (album.kind == "favorites") {
@@ -3229,6 +3394,206 @@ private fun AlbumManage(
                 }
             }
         }
+    }
+
+    if (shareOpen) {
+        val candidates = users.filter { u ->
+            u.userId != myId && members.none { it.userId == u.userId }
+        }
+        CossAlertDialog(onDismissRequest = { shareOpen = false },
+            title = { Text("הזמן חבר לאלבום", color = NTxt,
+                fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    if (candidates.isEmpty()) {
+                        Text("אין עוד משתמשים בשרת שאפשר להזמין. " +
+                            "חבר צריך קודם ליצור חשבון בגלריה.",
+                            color = NDim)
+                    } else {
+                        candidates.forEach { u ->
+                            Row(Modifier.fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    if (shareUser?.userId == u.userId)
+                                        Color(0xFF2E2E34)
+                                    else Color.Transparent)
+                                .clickable { shareUser = u }
+                                .padding(horizontal = 12.dp,
+                                    vertical = 10.dp),
+                                verticalAlignment =
+                                    Alignment.CenterVertically) {
+                                Column(Modifier.weight(1f)) {
+                                    Text(u.name, color = NTxt,
+                                        fontWeight = FontWeight.SemiBold)
+                                    Text("טביעת אצבע ${u.fingerprint}",
+                                        color = NDim, fontSize = 12.sp)
+                                }
+                                if (shareUser?.userId == u.userId) {
+                                    Text("✓", color = NAccent)
+                                }
+                            }
+                        }
+                        Spacer(Modifier.height(8.dp))
+                        Text("צפייה תמיד. מחיקה תמיד רק של הבעלים.",
+                            color = NDim, fontSize = 13.sp)
+                        Row(Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text("העלאה", color = NTxt,
+                                modifier = Modifier.weight(1f))
+                            Switch(checked = shareUpload,
+                                onCheckedChange = { shareUpload = it })
+                        }
+                        Row(Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically) {
+                            Text("הורדת מקור", color = NTxt,
+                                modifier = Modifier.weight(1f))
+                            Switch(checked = shareDownload,
+                                onCheckedChange = { shareDownload = it })
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = shareUser != null && !shareBusy,
+                    onClick = {
+                        val user = shareUser ?: return@TextButton
+                        val key = EncryptedSession.albumKeys[album.id]
+                        if (key == null) {
+                            onToast("האלבום לא פתוח עדיין")
+                            return@TextButton
+                        }
+                        shareBusy = true
+                        scope.launch {
+                            try {
+                                EncryptedApi.shareAlbum(
+                                    context, album.id, key, user,
+                                    shareUpload, shareDownload)
+                                shareOpen = false; shareUser = null
+                                reloadMembers(); onSharingChanged()
+                                onToast("האלבום שותף עם ${user.name}")
+                            } catch (e: Exception) {
+                                onToast("השיתוף נכשל")
+                            }
+                            shareBusy = false
+                        }
+                    }) {
+                    Text(if (shareBusy) "משתף…" else "שתף",
+                        color = NAccent)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { shareOpen = false }) {
+                    Text("ביטול", color = NDim)
+                }
+            })
+    }
+    editMember?.let { member ->
+        CossAlertDialog(onDismissRequest = { editMember = null },
+            title = { Text("הרשאות ${member.name}", color = NTxt,
+                fontWeight = FontWeight.Bold) },
+            text = {
+                Column {
+                    Text("צפייה תמיד. מחיקה תמיד רק של הבעלים.",
+                        color = NDim, fontSize = 13.sp)
+                    Row(Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("העלאה", color = NTxt,
+                            modifier = Modifier.weight(1f))
+                        Switch(checked = shareUpload,
+                            onCheckedChange = { shareUpload = it })
+                    }
+                    Row(Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically) {
+                        Text("הורדת מקור", color = NTxt,
+                            modifier = Modifier.weight(1f))
+                        Switch(checked = shareDownload,
+                            onCheckedChange = { shareDownload = it })
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = !shareBusy, onClick = {
+                    val user = users.firstOrNull {
+                        it.userId == member.userId
+                    }
+                    val key = EncryptedSession.albumKeys[album.id]
+                    if (user == null || key == null) {
+                        onToast("האלבום לא פתוח עדיין")
+                        return@TextButton
+                    }
+                    shareBusy = true
+                    scope.launch {
+                        try {
+                            EncryptedApi.shareAlbum(
+                                context, album.id, key, user,
+                                shareUpload, shareDownload)
+                            editMember = null
+                            reloadMembers(); onSharingChanged()
+                            onToast("ההרשאות עודכנו")
+                        } catch (e: Exception) {
+                            onToast("עדכון ההרשאות נכשל")
+                        }
+                        shareBusy = false
+                    }
+                }) { Text("שמור", color = NAccent) }
+            },
+            dismissButton = {
+                TextButton(onClick = { editMember = null }) {
+                    Text("ביטול", color = NDim)
+                }
+            })
+    }
+    removeMember?.let { member ->
+        CossAlertDialog(onDismissRequest = { removeMember = null },
+            title = { Text("להסיר את ${member.name}?", color = NTxt,
+                fontWeight = FontWeight.Bold) },
+            text = {
+                Text("הגישה לאלבום תיסגר ומפתח האלבום יוחלף, " +
+                    "כך שהמפתח הישן לא יפתח תמונות מהשרת. " +
+                    "תמונות שכבר הורדו לטלפון שלו נשארות אצלו.",
+                    color = NDim)
+            },
+            confirmButton = {
+                TextButton(enabled = !shareBusy, onClick = {
+                    val key = EncryptedSession.albumKeys[album.id]
+                    if (key == null) {
+                        onToast("האלבום לא פתוח עדיין")
+                        return@TextButton
+                    }
+                    shareBusy = true
+                    scope.launch {
+                        try {
+                            val metaPlain = JSONObject()
+                                .put("name", album.displayName)
+                                .put("sort_new_first",
+                                    album.sortNewFirst)
+                                .put("cover_file_id", album.coverFileId)
+                                .toString().toByteArray(Charsets.UTF_8)
+                            val newKey =
+                                EncryptedApi.removeMemberWithRotation(
+                                    context, album, key,
+                                    member.userId, metaPlain)
+                            EncryptedSession.albumKeys[album.id] = newKey
+                            key.fill(0)
+                            removeMember = null
+                            reloadMembers(); onSharingChanged()
+                            onToast("${member.name} הוסר מהאלבום")
+                        } catch (e: Exception) {
+                            onToast("ההסרה נכשלה")
+                        }
+                        shareBusy = false
+                    }
+                }) {
+                    Text(if (shareBusy) "מסיר…" else "הסר",
+                        color = NDanger)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { removeMember = null }) {
+                    Text("ביטול", color = NDim)
+                }
+            })
     }
     if (confirmClear) {
         CossAlertDialog(onDismissRequest = { confirmClear = false },

@@ -1436,5 +1436,176 @@ class AccountSessionTest(unittest.TestCase):
         self.assertEqual(code, 403)
 
 
+class SharingTest(unittest.TestCase):
+    """Regular-album sharing (2026-12-24): members, view/upload/
+    download permissions, owner-only delete, sealed album key,
+    rotation on removal. Default and ai albums never share."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.httpd = serve(Path(self.tmp.name) / "srv", port=0)
+        threading.Thread(target=self.httpd.serve_forever,
+                         daemon=True).start()
+        self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        self.owner = self.signup("ts-share-owner", "דוד", b"o")
+        self.friend = self.signup("ts-share-friend", "אמא", b"f")
+        self.other = self.signup("ts-share-other", "אבא", b"g")
+        self.auth = {"X-Tailscale-Id": "ts-share-owner",
+                     "X-Client": "gallery"}
+        self.fauth = {"X-Tailscale-Id": "ts-share-friend",
+                      "X-Client": "gallery"}
+
+    def tearDown(self):
+        self.httpd.shutdown()
+        self.tmp.cleanup()
+
+    def signup(self, ts, first, byte):
+        code, out = self.call("POST", "/users", {
+            "tailscale_id": ts, "first_name": first,
+            "last_name": "לוי", "public_key": b64(byte * 32)})
+        self.assertEqual(code, 201)
+        return out["user"]
+
+    def call(self, method, path, body=None, headers=None, raw=None):
+        data = raw if raw is not None else (
+            json.dumps(body).encode() if body is not None else None)
+        req = urllib.request.Request(self.base + path, data=data,
+                                     method=method)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req) as resp:
+                payload = resp.read()
+                try:
+                    return resp.status, json.loads(payload or b"{}")
+                except ValueError:
+                    return resp.status, payload
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            try:
+                return exc.code, json.loads(payload or b"{}")
+            except ValueError:
+                return exc.code, payload
+
+    def make_album_with_file(self):
+        code, out = self.call("POST", "/albums", {
+            "kind": "regular", "encrypted_meta": b64(b"meta"),
+            "wrapped_album_key": b64(b"owner-wrap")}, self.auth)
+        self.assertEqual(code, 201)
+        album_id = out["album"]["id"]
+        data = b"ciphertext-original"
+        code, out = self.call("POST", f"/albums/{album_id}/files", {
+            "size_encrypted": len(data),
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "wrapped_file_key": b64(b"file-wrap-v1"),
+            "encrypted_meta": b64(b"file-meta")}, self.auth)
+        self.assertEqual(code, 201)
+        file_id = out["file"]["id"]
+        for kind in ("original", "thumb200"):
+            code, _ = self.call(
+                "PUT", f"/files/{file_id}/blob/{kind}",
+                headers={**self.auth, "X-Sha256":
+                         hashlib.sha256(data).hexdigest()}, raw=data)
+            self.assertEqual(code, 201)
+        return album_id, file_id
+
+    def share(self, album_id, user, upload=False, download=False):
+        return self.call("POST", f"/albums/{album_id}/members", {
+            "user_id": user["id"],
+            "wrapped_album_key": b64(b"sealed-for-" + user["id"].encode()),
+            "can_upload": upload, "can_download": download}, self.auth)
+
+    def test_view_only_member_sees_thumbs_not_original(self):
+        album_id, file_id = self.make_album_with_file()
+        code, _ = self.share(album_id, self.friend)
+        self.assertEqual(code, 201)
+        code, out = self.call("GET", "/albums", headers=self.fauth)
+        shared = [a for a in out["albums"] if a["id"] == album_id]
+        self.assertEqual(len(shared), 1)
+        self.assertEqual(shared[0]["is_shared"], 1)
+        self.assertEqual(
+            base64.b64decode(shared[0]["wrapped_album_key"]),
+            b"sealed-for-" + self.friend["id"].encode())
+        code, _ = self.call("GET", f"/albums/{album_id}/files",
+                            headers=self.fauth)
+        self.assertEqual(code, 200)
+        code, _ = self.call("GET", f"/files/{file_id}/blob/thumb200",
+                            headers=self.fauth)
+        self.assertEqual(code, 200)
+        code, _ = self.call("GET", f"/files/{file_id}/blob/original",
+                            headers=self.fauth)
+        self.assertEqual(code, 403)
+        # No upload, no delete, no sharing onward.
+        code, _ = self.call("POST", f"/albums/{album_id}/files", {
+            "size_encrypted": 1, "sha256": "ab" * 32,
+            "wrapped_file_key": b64(b"w")}, self.fauth)
+        self.assertEqual(code, 403)
+        code, _ = self.call("DELETE", f"/files/{file_id}",
+                            headers=self.fauth)
+        self.assertEqual(code, 403)
+        code, _ = self.call("POST", f"/albums/{album_id}/members", {
+            "user_id": self.other["id"],
+            "wrapped_album_key": b64(b"sealed")}, self.fauth)
+        self.assertEqual(code, 403)
+        # Grant download: original opens. Owner perms cannot change.
+        code, _ = self.share(album_id, self.friend, download=True)
+        self.assertEqual(code, 201)
+        code, _ = self.call("GET", f"/files/{file_id}/blob/original",
+                            headers=self.fauth)
+        self.assertEqual(code, 200)
+        code, _ = self.call("POST", f"/albums/{album_id}/members", {
+            "user_id": self.owner["id"],
+            "wrapped_album_key": b64(b"x"),
+            "can_upload": False, "can_download": False}, self.auth)
+        self.assertEqual(code, 400)
+        code, _ = self.call(
+            "DELETE", f"/albums/{album_id}/members/{self.owner['id']}",
+            headers=self.auth)
+        self.assertEqual(code, 403)
+
+    def test_rotate_on_removal_rewraps_everything(self):
+        album_id, file_id = self.make_album_with_file()
+        self.share(album_id, self.friend, upload=True, download=True)
+        self.share(album_id, self.other)
+        # Incomplete wrap sets are refused whole.
+        code, _ = self.call("POST", f"/albums/{album_id}/rotate", {
+            "remove_user_id": self.friend["id"],
+            "wrapped_album_key": b64(b"owner-wrap-v2"),
+            "members": [], "files": []}, self.auth)
+        self.assertEqual(code, 400)
+        code, _ = self.call("POST", f"/albums/{album_id}/rotate", {
+            "remove_user_id": self.friend["id"],
+            "wrapped_album_key": b64(b"owner-wrap-v2"),
+            "encrypted_meta": b64(b"meta-v2"),
+            "members": [{"user_id": self.other["id"],
+                         "wrapped_album_key": b64(b"sealed-v2")}],
+            "files": [{"file_id": file_id,
+                       "wrapped_file_key": b64(b"file-wrap-v2")}]},
+            self.auth)
+        self.assertEqual(code, 200)
+        code, out = self.call("GET", "/albums", headers=self.fauth)
+        self.assertNotIn(album_id, [a["id"] for a in out["albums"]])
+        code, _ = self.call("GET", f"/files/{file_id}/blob/thumb200",
+                            headers=self.fauth)
+        self.assertEqual(code, 403)
+        code, out = self.call("GET", f"/albums/{album_id}/files",
+                              headers=self.auth)
+        self.assertEqual(
+            base64.b64decode(out["files"][0]["wrapped_file_key"]),
+            b"file-wrap-v2")
+
+    def test_ai_and_default_albums_never_share(self):
+        code, out = self.call("POST", "/albums", {"kind": "ai"},
+                              self.auth)
+        self.assertEqual(code, 201)
+        code, _ = self.share(out["album"]["id"], self.friend)
+        self.assertEqual(code, 403)
+        code, out = self.call("GET", "/albums", headers=self.auth)
+        for album in out["albums"]:
+            if album["kind"] in ("main", "favorites", "private"):
+                code, _ = self.share(album["id"], self.friend)
+                self.assertEqual(code, 403, album["kind"])
+
+
 if __name__ == "__main__":
     unittest.main()
