@@ -37,10 +37,10 @@ def require(db, client: str, user_id: str, album_id: str, action: str) -> dict:
     if album is None:
         raise Denied("album not found")
     check_client_album(client, album)
-    if action == "share" and album["kind"] in DEFAULT_ALBUM_KINDS:
+    if action == "share" and album["kind"] != "regular":
         raise Denied(
-            "default albums (main/favorites/private) are private to the owner; "
-            "members cannot be added or removed and they cannot be shared")
+            "only regular albums can be shared; main/favorites/private "
+            "are private to the owner and ai albums are not shared")
     if action == "delete":
         if album["owner_id"] != user_id:
             raise Denied("delete is owner-only")

@@ -1054,7 +1054,7 @@ object Account {
  * לא זמין בכל הגרסאות שהאפליקציה תומכת בהן (minSdk 26).
  * כאן צריך רק גזירת מפתח ציבורי ממפתח פרטי אקראי.
  */
-private object X25519 {
+internal object X25519 {
     private val P: BigInteger =
         BigInteger.ONE.shiftLeft(255).subtract(BigInteger.valueOf(19))
     private val A24: BigInteger = BigInteger.valueOf(121665)
@@ -1066,6 +1066,24 @@ private object X25519 {
         val scalar = decodeLittleEndian(k)
         val result = ladder(scalar, BigInteger.valueOf(9))
         return encodeLittleEndian(result)
+    }
+
+    /**
+     * X25519 shared secret with a peer public key (album sharing).
+     * Same ladder as publicKey, with the peer's u coordinate.
+     * An all-zero result (small-order peer key) is rejected.
+     */
+    fun sharedSecret(privateKey: ByteArray, peerPublic: ByteArray): ByteArray {
+        require(peerPublic.size == 32) { "bad public key" }
+        val k = privateKey.copyOf()
+        k[0] = (k[0].toInt() and 248).toByte()
+        k[31] = ((k[31].toInt() and 127) or 64).toByte()
+        val u = peerPublic.copyOf()
+        u[31] = (u[31].toInt() and 127).toByte()
+        val result = ladder(decodeLittleEndian(k), decodeLittleEndian(u))
+        val out = encodeLittleEndian(result)
+        require(out.any { it != 0.toByte() }) { "bad peer key" }
+        return out
     }
 
     private fun decodeLittleEndian(bytes: ByteArray): BigInteger {
