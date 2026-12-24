@@ -300,7 +300,10 @@ object UploadQueue {
         // מזהה קבוע (העלאת ZIP): ניסיון חוזר לא יוצר כפילות,
         // לא בתור ולא בשרת (client_upload_id אידמפוטנטי).
         clientUploadId: String? = null,
-        zipFingerprint: String = ""
+        zipFingerprint: String = "",
+        // גיבוי אוטומטי: מפתחות רישום כפילויות שייסמנו רק אחרי
+        // שההעלאה באמת הגיעה לשרת (ב-UploadWorker).
+        backupDoneKeys: List<String> = emptyList()
     ): String {
         val uuid = clientUploadId ?: UUID.randomUUID().toString()
         if (clientUploadId != null && isQueued(ctx, uuid)) {
@@ -340,6 +343,7 @@ object UploadQueue {
                     .put("client_upload_id", uuid)
                     .put("album_id", album.id)
                     .put("zip_fingerprint", zipFingerprint)
+                    .put("backup_done_keys", JSONArray(backupDoneKeys))
                     .put("size_encrypted", encOriginal.size)
                     .put("sha256", EncryptedCrypto.sha256Hex(encOriginal))
                     .put("wrapped_file_key",
@@ -435,14 +439,22 @@ class UploadWorker(ctx: Context, params: WorkerParameters) :
 
         val done = AtomicInteger(0)
         val failures = AtomicInteger(0)
+        val deferredBackup = AtomicInteger(0)
         coroutineScope {
             val semaphore = Semaphore(3)
             dirs.map { dir ->
                 async {
                     semaphore.withPermit {
                         try {
-                            uploadOne(ctx, dir)
-                            dir.deleteRecursively()
+                            if (isBackupItem(dir) &&
+                                !Backup.canUploadNow(ctx)) {
+                                // גיבוי מחכה ל-WiFi/טעינה; לא מוחקים
+                                // מהתור, הריצה הבאה תנסה שוב.
+                                deferredBackup.incrementAndGet()
+                            } else {
+                                uploadOne(ctx, dir)
+                                dir.deleteRecursively()
+                            }
                         } catch (e: CancellationException) {
                             throw e
                         } catch (_: Throwable) {
@@ -459,7 +471,8 @@ class UploadWorker(ctx: Context, params: WorkerParameters) :
             }.awaitAll()
         }
         runCatching { nm.cancel(NOTIF_ID) }
-        return if (failures.get() > 0 && runAttemptCount < 10) {
+        return if ((failures.get() > 0 || deferredBackup.get() > 0) &&
+            runAttemptCount < 10) {
             Result.retry()
         } else {
             // אחרי 10 ניסיונות משאירים את התיקיות; ההעלאה הבאה
@@ -467,6 +480,12 @@ class UploadWorker(ctx: Context, params: WorkerParameters) :
             Result.success()
         }
     }
+
+    private fun isBackupItem(dir: File): Boolean = runCatching {
+        val arr = JSONObject(File(dir, "meta.json")
+            .readText(Charsets.UTF_8)).optJSONArray("backup_done_keys")
+        arr != null && arr.length() > 0
+    }.getOrDefault(false)
 
     private suspend fun uploadOne(ctx: Context, dir: File) {
         val meta = withContext(Dispatchers.IO) {
@@ -495,6 +514,13 @@ class UploadWorker(ctx: Context, params: WorkerParameters) :
             encryptedMetaB64 = meta.getString("encrypted_meta"),
             blobs = blobs
         )
+        val backupKeys = meta.optJSONArray("backup_done_keys")
+        if (backupKeys != null && backupKeys.length() > 0) {
+            // גיבוי אוטומטי הגיע לשרת: רק עכשיו מסמנים כמגובה.
+            Backup.markDone(ctx, (0 until backupKeys.length())
+                .map { backupKeys.getString(it) })
+            Backup.noteUploaded(ctx)
+        }
         if (zipFp.isNotBlank()) {
             if (UploadQueue.isZipUndone(ctx, zipFp)) {
                 // הביטול קרה באמצע ההעלאה הזו: מוחקים מהשרת את
