@@ -15,7 +15,7 @@
 [![Encryption](https://img.shields.io/badge/Encryption-on--device-6C5CE7)](#איך-ההצפנה-עובדת)
 [![AI-written code](https://img.shields.io/badge/Code-100%25%20AI--written-8A2BE2)](NOTICE.md)
 
-🤖 **כל הקוד בפרויקט הזה נכתב על ידי AI** — Muso, העוזרת האישית של RearmostP, שגם בנתה, בדקה ותיעדה אותו בהכוונתו.
+🤖 **כל הקוד בפרויקט הזה נכתב על ידי AI** — Muso, העוזר האישי של RearmostP, שגם בנתה, בדקה ותיעדה אותו בהכוונתו.
 
 </div>
 
