@@ -40,9 +40,12 @@ class GalleryDB:
     def __init__(self, path: str | Path):
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(self.path, check_same_thread=False)
-        self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
+        # One connection per thread: a single shared connection let
+        # concurrent handlers interleave transactions and wedge each
+        # other (uploads hung in user_for_session/create_file while
+        # GETs still worked, 2026-12-24). WAL + busy_timeout lets
+        # per-thread connections queue instead of failing.
+        self._local = threading.local()
         self.conn.execute("PRAGMA journal_mode = WAL")
         # Serializes the multi-row speed-stage operations
         # (move/copy/trash/idempotent create) on the shared connection.
@@ -57,6 +60,17 @@ class GalleryDB:
         # existed get their main+favorites on service start, exactly
         # once (partial unique index + existence check).
         self.backfill_default_albums()
+
+    @property
+    def conn(self) -> sqlite3.Connection:
+        c = getattr(self._local, "conn", None)
+        if c is None:
+            c = sqlite3.connect(self.path, timeout=30.0)
+            c.row_factory = sqlite3.Row
+            c.execute("PRAGMA foreign_keys = ON")
+            c.execute("PRAGMA busy_timeout = 30000")
+            self._local.conn = c
+        return c
 
     def _migrate_users(self) -> None:
         """Rebuild users without email/phone (removed 2026-12-22:

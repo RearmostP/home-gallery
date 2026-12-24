@@ -5,6 +5,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Build
+import android.util.Log
 import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
@@ -1055,7 +1056,10 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
      */
     suspend fun provisionAutoBackup(): Boolean {
         if (!Backup.isEnabled(context)) return false
-        if (EncryptedSession.masterKey == null) return false
+        val master = EncryptedSession.masterKey ?: run {
+            Backup.recordError(context, "פתח את הגלריה כדי לחבר את התיקיות לאלבומים")
+            return false
+        }
         val selected = Backup.selectedBuckets(context)
         if (selected.isEmpty()) {
             Backup.saveTargets(context, emptyList())
@@ -1064,55 +1068,93 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
         val buckets = withContext(Dispatchers.IO) {
             Backup.listBuckets(context)
         }.filter { it.id in selected }
-        if (buckets.isEmpty()) return false
+        if (buckets.isEmpty()) {
+            Backup.recordError(context, "לא נמצאו התיקיות שנבחרו לגיבוי")
+            return false
+        }
+        // תיקייה שנבחרה וכבר לא קיימת בטלפון לא תחסום את כל
+        // הגיבוי לנצח: מנקים אותה מהבחירה.
+        if (buckets.size < selected.size) {
+            Backup.setSelectedBuckets(context, buckets.map { it.id }.toSet())
+        }
         val myId = Account.info(context)?.userId
         val targets = mutableListOf<BackupTarget>()
+        var firstError = ""
+        // כל תיקייה בנפרד: כשל באחת לא מבטל חיבור של האחרות,
+        // והמיפוי נשמר מיד אחרי כל תיקייה שהתחברה.
         for (bucket in buckets) {
-            val album = if (bucket.isCamera) {
-                albums.firstOrNull { it.kind == "main" }
-                    ?: return false
-            } else {
-                val name = backupAlbumName(bucket.name)
-                albums.firstOrNull {
-                    it.kind == "regular" && it.ownerId == myId &&
-                        it.displayName == name
-                } ?: run {
-                    val master = EncryptedSession.masterKey
-                        ?: return false
-                    val albumKey = EncryptedCrypto.randomKey()
-                    val meta = EncryptedCrypto.encrypt(albumKey,
-                        JSONObject().put("name", name)
-                            .put("sort_new_first", true)
-                            .toString().toByteArray(Charsets.UTF_8))
-                    val wrapped = EncryptedCrypto.encrypt(master, albumKey)
-                    val id = EncryptedApi.createRegularAlbum(
-                        context, meta, wrapped)
-                    EncryptedSession.albumKeys[id] = albumKey
-                    val created = EncAlbum(
-                        id = id, kind = "regular", encryptedMeta = meta,
-                        wrappedKey = wrapped, canUpload = true,
-                        canDownload = true, displayName = name,
-                        ownerId = myId ?: "")
-                    albums = albums + created
-                    filesByAlbum = filesByAlbum + (id to emptyList())
-                    created
+            try {
+                val album = if (bucket.isCamera) {
+                    albums.firstOrNull { it.kind == "main" && it.ownerId == myId }
+                        ?: albums.firstOrNull { it.kind == "main" }
+                        ?: throw RuntimeException("אלבום גלריה כללית לא נמצא")
+                } else {
+                    val name = backupAlbumName(bucket.name)
+                    albums.firstOrNull {
+                        it.kind == "regular" && it.canUpload &&
+                            it.displayName == name &&
+                            (it.ownerId == myId || it.ownerId.isBlank())
+                    } ?: run {
+                        val albumKey = EncryptedCrypto.randomKey()
+                        val meta = EncryptedCrypto.encrypt(albumKey,
+                            JSONObject().put("name", name)
+                                .put("sort_new_first", true)
+                                .toString().toByteArray(Charsets.UTF_8))
+                        val wrapped = EncryptedCrypto.encrypt(master, albumKey)
+                        val id = EncryptedApi.createRegularAlbum(
+                            context, meta, wrapped)
+                        EncryptedSession.albumKeys[id] = albumKey
+                        val created = EncAlbum(
+                            id = id, kind = "regular", encryptedMeta = meta,
+                            wrappedKey = wrapped, canUpload = true,
+                            canDownload = true, displayName = name,
+                            ownerId = myId ?: "")
+                        albums = albums + created
+                        filesByAlbum = filesByAlbum + (id to emptyList())
+                        created
+                    }
                 }
+                // מפתח מהסשן, ואם חסר (מטמון/פתיחה חלקית) פותחים
+                // ישירות מהעטיפה במקום להיכשל בשקט.
+                val key = EncryptedSession.albumKeys[album.id]
+                    ?: album.wrappedKey?.let { wrapped ->
+                        val opened = if (EncryptedCrypto.isSealed(wrapped)) {
+                            val priv = EncryptedApi.identityPrivateKey(context)
+                                ?: throw RuntimeException("מפתח זהות חסר")
+                            val pub = EncryptedSession.identityPublicKey
+                                ?: X25519.publicKey(priv)
+                            withContext(Dispatchers.Default) {
+                                EncryptedCrypto.unsealAlbumKey(wrapped, priv, pub)
+                            }
+                        } else withContext(Dispatchers.Default) {
+                            EncryptedCrypto.decrypt(master, wrapped)
+                        }
+                        EncryptedSession.albumKeys[album.id] = opened
+                        opened
+                    } ?: throw RuntimeException(
+                        "מפתח האלבום \"${album.displayName}\" לא נפתח")
+                AutoBackupKeys.store(context, album.id, key)
+                targets += BackupTarget(
+                    bucketId = bucket.id,
+                    folderName = bucket.name,
+                    albumId = album.id,
+                    albumName = if (bucket.isCamera) "גלריה כללית"
+                        else album.displayName,
+                    wrappedKeyHash = album.wrappedKey?.let {
+                        EncryptedCrypto.sha256Hex(it)
+                    } ?: ""
+                )
+                Backup.saveTargets(context, targets)
+            } catch (e: Exception) {
+                Log.e("AutoBackup", "provision ${bucket.name} failed", e)
+                if (firstError.isBlank()) firstError =
+                    "חיבור \"${bucket.name}\" נכשל: ${e.message ?: "שגיאה"}"
             }
-            val key = EncryptedSession.albumKeys[album.id] ?: return false
-            AutoBackupKeys.store(context, album.id, key)
-            targets += BackupTarget(
-                bucketId = bucket.id,
-                folderName = bucket.name,
-                albumId = album.id,
-                albumName = if (bucket.isCamera) "גלריה כללית"
-                    else album.displayName,
-                wrappedKeyHash = album.wrappedKey?.let {
-                    EncryptedCrypto.sha256Hex(it)
-                } ?: ""
-            )
         }
         Backup.saveTargets(context, targets)
-        return true
+        if (firstError.isNotBlank()) Backup.recordError(context, firstError)
+        else if (targets.isNotEmpty()) Backup.recordError(context, "")
+        return targets.size == buckets.size
     }
 
     /**

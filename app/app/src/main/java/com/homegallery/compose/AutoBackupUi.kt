@@ -200,7 +200,7 @@ internal fun AutoBackupSection(
             } else "עוד לא"
             val pendingText = when {
                 !hasPerm -> "—"
-                pending == null -> "מחבר תיקיות…"
+                pending == null -> "ממתין לחיבור תיקיות"
                 pending == 0 -> "הכול מגובה"
                 else -> "$pending ממתינות"
             }
@@ -237,9 +237,18 @@ internal fun AutoBackupSection(
                                 Backup.setEnabled(context, true)
                                 enabled = true
                             }
-                            enableAndProvision(runNow = false)
-                            BackupScheduler.runNowManual(context)
-                            onToast("מגבה ברקע")
+                            scope.launch {
+                                val ok = runCatching { provision() }
+                                    .getOrDefault(false)
+                                tick++
+                                if (ok) {
+                                    BackupScheduler.runNowManual(context)
+                                    onToast("מגבה ברקע")
+                                } else {
+                                    onToast("חיבור התיקיות לאלבומים נכשל. " +
+                                        "בדוק חיבור לשרת")
+                                }
+                            }
                         }
                         tick++
                     },
