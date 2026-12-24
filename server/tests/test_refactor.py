@@ -748,6 +748,12 @@ class EncryptedAlbumTest(unittest.TestCase):
                 "encrypted_meta": b64(b"enc-meta")}, auth)
             self.assertEqual(code, 201)
             file_id = out["file"]["id"]
+            thumb = b"enc-thumb"
+            code, _ = call("PUT", f"/files/{file_id}/blob/thumb200",
+                           headers={**auth, "X-Sha256":
+                                    hashlib.sha256(thumb).hexdigest()},
+                           raw=thumb)
+            self.assertEqual(code, 201)
             code, _ = call("PUT", f"/files/{file_id}/blob/original",
                            headers={**auth, "X-Sha256": digest},
                            raw=cipher)
@@ -906,6 +912,15 @@ class SpeedStageTest(unittest.TestCase):
         self.assertIn(code, (200, 201))
         fid = out["file"]["id"]
         if code == 201:
+            # App uploads thumb200 first; a file is listed only once
+            # its small thumbnail exists.
+            thumb = b"thumb-" + cipher[:8]
+            code, out = self.call(
+                "PUT", f"/files/{fid}/blob/thumb200",
+                headers={**self.auth,
+                         "X-Sha256": hashlib.sha256(thumb).hexdigest()},
+                raw=thumb)
+            self.assertEqual(code, 201)
             code, out = self.call(
                 "PUT", f"/files/{fid}/blob/original",
                 headers={**self.auth, "X-Sha256": digest}, raw=cipher)
@@ -928,7 +943,8 @@ class SpeedStageTest(unittest.TestCase):
         cipher = b"same-ciphertext" * 64
         fid1, digest = self.upload(self.album_a, cipher)
         before = self.physical_blobs()
-        self.assertEqual(len(before), 1)
+        # original + thumb200
+        self.assertEqual(len(before), 2)
         stat_before = before[0].stat()
         fid2, _ = self.upload(self.album_b, cipher)
         # Same content: one physical blob, not rewritten, CAS path.
@@ -941,8 +957,8 @@ class SpeedStageTest(unittest.TestCase):
         self.assertEqual(
             rel, f"blobs/{digest[:2]}/{digest[2:4]}/{digest}.enc")
         self.assertTrue(is_cas_path(rel, digest))
-        self.assertEqual({r["relative_path"] for r in self.blob_rows()},
-                         {rel})
+        self.assertIn(rel,
+                      {r["relative_path"] for r in self.blob_rows()})
         # ETag + immutable cache, and If-None-Match -> 304.
         req = urllib.request.Request(
             self.base + f"/files/{fid1}/blob/original")
@@ -1125,8 +1141,9 @@ class SpeedStageTest(unittest.TestCase):
         # Shared physical blob: same path, no new file on disk.
         self.assertEqual(self.physical_blobs(), physical_before)
         rows = self.blob_rows()
-        self.assertEqual(len(rows), 2)
-        self.assertEqual(len({r["relative_path"] for r in rows}), 1)
+        # original + thumb200, each shared by source and copy
+        self.assertEqual(len(rows), 4)
+        self.assertEqual(len({r["relative_path"] for r in rows}), 2)
         # Copy without meta keeps the source meta.
         code, out = self.call("POST", "/files/copy", {
             "target_album_id": self.album_b,
@@ -1233,6 +1250,9 @@ class SpeedStageTest(unittest.TestCase):
             "client_upload_id": "upload-1"}, self.auth)
         self.assertEqual(code, 200)
         self.assertEqual(out["file"]["id"], fid1)
+        # Retry learns which blobs already landed, to skip re-sending.
+        self.assertEqual(sorted(out["blob_kinds"]),
+                         ["original", "thumb200"])
         code, out = self.call("GET", f"/albums/{self.album_a}/files",
                               headers=self.auth)
         self.assertEqual(len(out["files"]), 1)

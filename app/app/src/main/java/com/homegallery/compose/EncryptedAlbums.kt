@@ -70,7 +70,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
@@ -543,13 +545,16 @@ object EncryptedApi {
                     .put("encrypted_meta", b64(encMeta))
             )
             val fileId = created.getJSONObject("file").getString("id")
-            putBytes(ctx, "/files/$fileId/blob/original", encOriginal)
+            // Thumbs first, original last: the photo becomes visible
+            // in the grid within seconds even on a weak link, while
+            // the large original is still uploading.
             for ((kind, plain) in thumbs) {
                 val enc = withContext(Dispatchers.Default) {
                     EncryptedCrypto.encrypt(fileKey, plain)
                 }
                 putBytes(ctx, "/files/$fileId/blob/$kind", enc)
             }
+            putBytes(ctx, "/files/$fileId/blob/original", encOriginal)
             return fileId
         } finally {
             fileKey.fill(0)
@@ -853,9 +858,35 @@ object EncryptedApi {
                 .put("encrypted_meta", encryptedMetaB64)
         )
         val fileId = created.getJSONObject("file").getString("id")
-        // מקורי קודם, אחריו ממוזערות.
-        for ((kind, bytes) in blobs.sortedBy { it.first != "original" }) {
-            putBytes(ctx, "/files/$fileId/blob/$kind", bytes)
+        // Retry of an interrupted upload: the server tells us which
+        // blobs already landed, so we never re-send a large original
+        // that is already stored (the old behaviour wasted most of a
+        // weak link re-uploading from scratch after every hiccup).
+        val stored = created.optJSONArray("blob_kinds")?.let { arr ->
+            (0 until arr.length()).map { arr.optString(it) }.toSet()
+        } ?: emptySet()
+        // Thumbs first (small to large), original last: visible in
+        // the grid quickly; backup counts as done only after the
+        // original lands too.
+        val order = listOf("thumb200", "thumb800", "thumb1600", "original")
+        for ((kind, bytes) in blobs.sortedBy {
+            order.indexOf(it.first).let { i -> if (i < 0) order.size else i }
+        }) {
+            if (kind in stored) continue
+            var lastError: Throwable? = null
+            for (attempt in 1..3) {
+                try {
+                    putBytes(ctx, "/files/$fileId/blob/$kind", bytes)
+                    lastError = null
+                    break
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Throwable) {
+                    lastError = e
+                    if (attempt < 3) delay(attempt * 3000L)
+                }
+            }
+            if (lastError != null) throw lastError
         }
         return fileId
     }
