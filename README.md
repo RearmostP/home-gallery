@@ -13,6 +13,9 @@
 [![Server](https://img.shields.io/badge/Server-Python%20%2F%20SQLite-3776AB?logo=python&logoColor=white)](server/)
 [![Network](https://img.shields.io/badge/Network-Tailscale-242424?logo=tailscale&logoColor=white)](#חיבור-וזהות)
 [![Encryption](https://img.shields.io/badge/Encryption-on--device-6C5CE7)](#איך-ההצפנה-עובדת)
+[![AI-written code](https://img.shields.io/badge/Code-100%25%20AI--written-8A2BE2)](NOTICE.md)
+
+🤖 **כל הקוד בפרויקט הזה נכתב על ידי AI** — נועה, העוזרת האישית של RearmostP, שגם בנתה, בדקה ותיעדה אותו בהכוונתו.
 
 </div>
 
@@ -160,6 +163,12 @@ GALLERY_DATA=/tmp/gallery-data python3 -m gallery_refactor.server
 - [תיעוד ה־API של השרת](server/API.md)
 - [מחזור החיים של השרת](server/LIFECYCLE.md)
 - [README של השרת](server/README.md)
+
+## קרדיט
+
+🤖 **כל הקוד בפרויקט נכתב על ידי AI.**
+
+הקוד נכתב על ידי **נועה**, העוזרת האישית של RearmostP. RearmostP הגה את הפרויקט, קבע את הכיוון והארכיטקטורה, בדק את התוצאות על החומרה והטלפונים שלו, והחליט מה נכנס ומה לא. נועה כתבה את הקוד, הריצה בדיקות, תיעדה את המערכת ודחפה את הקומיטים. 😉
 
 ## רישיון
 
