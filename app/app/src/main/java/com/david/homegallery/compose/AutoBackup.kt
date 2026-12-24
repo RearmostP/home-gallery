@@ -1,6 +1,7 @@
 package com.david.homegallery.compose
 
 import android.Manifest
+import android.util.Log
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.ExifInterface
@@ -20,6 +21,7 @@ import androidx.work.ExistingPeriodicWorkPolicy
 import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
@@ -410,7 +412,7 @@ object Backup {
         val selected = selectedBuckets(ctx)
         if (selected.isEmpty()) return 0
         val byBucket = targets(ctx).associateBy { it.bucketId }
-        if (selected.any { it !in byBucket }) return null
+        if (byBucket.isEmpty()) return null
         val done = loadDone(ctx)
         return queryItems(ctx, selected).count { item ->
             val albumId = byBucket[item.bucketId]?.albumId
@@ -576,6 +578,9 @@ object BackupScheduler {
 
     private fun enqueueNow(ctx: Context, force: Boolean, replace: Boolean) {
         val req = OneTimeWorkRequestBuilder<BackupWorker>()
+            // מזורז: בלי זה JobScheduler של אנדרואיד 14+ דוחה
+            // את הריצה ב"גמישות" גם כשלחצו "גבה עכשיו".
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .setConstraints(constraints(ctx))
             .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 1, TimeUnit.MINUTES)
             .setInputData(workDataOf(KEY_FORCE to force))
@@ -603,10 +608,13 @@ class BackupWorker(ctx: Context, params: WorkerParameters) :
         val selected = Backup.selectedBuckets(ctx)
         if (selected.isEmpty()) return Result.success()
         val byBucket = Backup.targets(ctx).associateBy { it.bucketId }
-        if (selected.any { it !in byBucket }) {
+        if (byBucket.isEmpty() || selected.none { it in byBucket }) {
             Backup.recordError(ctx,
                 "פתח את הגלריה כדי לחבר את התיקיות לאלבומים")
-            return Result.success()
+            // חיבור התיקיות קורה כשהגלריה פתוחה; מנסים שוב
+            // במקום לוותר, כדי שמרוץ עם החיבור יתאושש לבד.
+            return if (runAttemptCount < MAX_ATTEMPTS) Result.retry()
+            else Result.success()
         }
         if (Account.sessionToken(ctx) == null) {
             Backup.recordError(ctx,
@@ -687,10 +695,13 @@ class BackupWorker(ctx: Context, params: WorkerParameters) :
                             processed.incrementAndGet()
                             try {
                                 queueOne(ctx, item, byBucket, done, salt)
-                                queued.incrementAndGet()
+                                if (queued.incrementAndGet() % 5 == 1) {
+                                    UploadQueue.enqueueWork(ctx)
+                                }
                             } catch (e: CancellationException) {
                                 throw e
                             } catch (e: Throwable) {
+                                Log.e("AutoBackup", "queue failed", e)
                                 failures.incrementAndGet()
                                 lastError.set(
                                     e.message ?: "שגיאת גיבוי")

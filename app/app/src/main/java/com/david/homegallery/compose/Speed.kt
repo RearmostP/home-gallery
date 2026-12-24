@@ -5,6 +5,7 @@ import android.app.NotificationManager
 import android.content.Context
 import android.content.pm.ServiceInfo
 import android.os.Build
+import android.util.Log
 import android.util.Base64
 import androidx.core.app.NotificationCompat
 import androidx.work.BackoffPolicy
@@ -14,6 +15,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.ForegroundInfo
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
+import androidx.work.OutOfQuotaPolicy
 import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import kotlinx.coroutines.CancellationException
@@ -371,6 +373,7 @@ object UploadQueue {
 
     fun enqueueWork(ctx: Context) {
         val req = OneTimeWorkRequestBuilder<UploadWorker>()
+            .setExpedited(OutOfQuotaPolicy.RUN_AS_NON_EXPEDITED_WORK_REQUEST)
             .setConstraints(
                 Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -457,7 +460,13 @@ class UploadWorker(ctx: Context, params: WorkerParameters) :
                             }
                         } catch (e: CancellationException) {
                             throw e
-                        } catch (_: Throwable) {
+                        } catch (e: Throwable) {
+                            Log.e("UploadWorker", "upload failed", e)
+                            if (isBackupItem(dir)) {
+                                Backup.recordError(ctx,
+                                    "העלאת גיבוי נכשלה: " +
+                                        (e.message ?: "שגיאת רשת"))
+                            }
                             failures.incrementAndGet()
                         } finally {
                             val d = done.incrementAndGet()
