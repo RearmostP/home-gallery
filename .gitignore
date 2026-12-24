@@ -1,0 +1,25 @@
+# Live data and secrets never enter the repo
+data/
+*.keystore
+*.jks
+.env
+.env.*
+local.properties
+
+# Build output
+build/
+.gradle/
+*/build/
+*.apk
+*.aab
+*.idsig
+__pycache__/
+*.pyc
+
+# Binary dependency built from tsnet-android; decision pending before push
+app/app/libs/*.aar
+
+# Editor / OS
+.idea/
+*.iml
+.DS_Store

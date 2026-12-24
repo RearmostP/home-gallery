@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- רקע כהה כמו בתמונת האייקון של דוד -->
+    <color name="ic_launcher_background">#2B2C31</color>
+</resources>

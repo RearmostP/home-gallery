@@ -1,0 +1,801 @@
+"""Packet service for the gallery refactor.
+
+Two clients, X-Client: gallery|ai, as today. HTTP by default; HTTPS is
+opt-in and off by default (traffic already runs inside Tailscale and the
+content is album-encrypted).
+
+New-user intake (POST /users) follows David's flow: first + last name
+and a public key from the phone. No email, no phone -- a private
+gallery where everyone knows everyone; login picks the user by name
+from the directory (GET /users) and the local password opens the
+vault. The
+password stays on the phone and is rejected if sent. Tailscale linking
+is optional: the server must also work without Tailscale (future GitHub
+use), with the server address configured in the app settings. Every
+user gets default albums with the account -- 'main' (general
+gallery), 'favorites' and 'private' -- private to the owner, with no
+members and no sharing; sharing is only for regular albums the user
+creates. Encrypted albums: the phone generates albumKey, wraps it
+with masterKey (main/favorites/regular) or, for 'private', only with
+a special passphrase typed at every open and never stored; fileKey
+per file wraps with albumKey and photo/thumbs/meta are encrypted on
+the phone before upload. The server holds no key and no plaintext.
+
+Identity (2026-12-24): the gallery account, not the Tailscale
+account. The family reaches the server through one manually defined
+Tailscale auth key -- that key only opens the network, and everyone
+arriving through it looks like the same Tailscale account, so whois
+identity would make the whole family one user. Instead each person
+signs in to the gallery with their own name+password: the phone
+opens the vault locally and sends the vault proof once to
+POST /session, which returns a random bearer token (only its
+SHA-256 is stored, bound to user + client kind, 30-day sliding
+expiry). Every other request carries Authorization: Bearer <token>
+and is authorized as that gallery account. Sign-out
+(DELETE /session) and password change revoke tokens.
+
+Identity modes: "account" (production) requires a session token;
+"local" (tests/dev only) additionally trusts the X-Tailscale-Id
+header so the test suite can act as a user without a vault, and must
+never be exposed outside a trusted boundary.
+
+The server stores and returns opaque encrypted blobs and wrapped keys.
+It never decrypts, never makes thumbnails, never reads EXIF.
+
+Speed stage (2026-12-24): blobs are content-addressed
+(blobs/aa/bb/<sha256>.enc, dedup; old album/file paths migrate on
+startup), so moving a file between albums is one transaction that
+only re-wraps fileKey for the target albumKey (POST /files/move),
+copying shares the physical blob (POST /files/copy), trash is bulk
+(POST /files/trash), upload retries are idempotent via
+client_upload_id, and blob GETs carry ETag/Cache-Control immutable
+for phone-side caching. A physical blob is deleted only when no
+blobs row references it any more.
+"""
+from __future__ import annotations
+
+import base64
+import json
+import ssl
+import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import parse_qs, urlparse
+
+from .blobs import BlobStore, migrate_to_cas
+from .db import DEFAULT_ALBUM_KINDS, DefaultAlbumError, GalleryDB
+from .permissions import Denied, require
+from .users import (ConflictError, ValidationError, validate_login,
+                    validate_new_user, validate_vault)
+
+# Failed vault-proof attempts per (user, source IP): the proof is a
+# 256-bit HMAC, so guessing is not the threat; this only stops a
+# broken or hostile client from hammering /session and /vault/password.
+_proof_failures: dict[tuple[str, str], list[float]] = {}
+PROOF_FAILURE_LIMIT = 20
+PROOF_FAILURE_WINDOW = 600.0
+
+
+def b64d(value):
+    return base64.b64decode(value) if value else None
+
+
+def b64e(value):
+    return base64.b64encode(value).decode() if isinstance(value, (bytes, bytearray)) else value
+
+
+def public(row: dict) -> dict:
+    return {k: b64e(v) for k, v in row.items()}
+
+
+def public_vault(vault: dict) -> dict:
+    return {
+        "password_wrap": public(vault["password_wrap"]),
+        "recovery_wrap": public(vault["recovery_wrap"]),
+        "identity_wrapped": b64e(vault["identity_wrapped"]),
+    }
+
+
+class App:
+    def __init__(self, data_dir: str | Path, identity: str = "local"):
+        self.data_dir = Path(data_dir)
+        self.identity = identity
+        self.db = GalleryDB(self.data_dir / "gallery.db")
+        self.blobs = BlobStore(self.data_dir)
+        # CAS migration (speed stage): repoint old
+        # blobs/<album>/<file> rows to blobs/aa/bb/<sha256>.enc.
+        # Idempotent; missing files are skipped and logged.
+        self.blob_migration = migrate_to_cas(self.db, self.blobs)
+
+
+def make_handler(app: App):
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            # Access log for diagnosis: method/path/status only,
+            # never bodies, headers or credentials.
+            try:
+                line = (f"{time.strftime('%Y-%m-%dT%H:%M:%S')} "
+                        f"{self.client_address[0]} "
+                        f"{self.command} {self.path} "
+                        f"{fmt % args if args else fmt}\n")
+                with open(app.data_dir / "access.log", "a") as fh:
+                    fh.write(line)
+            except Exception:
+                pass
+
+        def send_json(self, code, obj):
+            body = json.dumps(obj).encode()
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def read_json(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            return json.loads(self.rfile.read(length) or b"{}")
+
+        @property
+        def client(self):
+            return self.headers.get("X-Client", "gallery")
+
+        def bearer_token(self):
+            auth = self.headers.get("Authorization") or ""
+            if auth.lower().startswith("bearer "):
+                return auth[7:].strip()
+            return ""
+
+        def current_user(self):
+            # A session token decides who you are. The Tailscale
+            # account of the connection never does: with the shared
+            # family auth key it is the same for everyone.
+            token = self.bearer_token()
+            if token:
+                return app.db.user_for_session(token, self.client)
+            if app.identity == "local":
+                # Tests/dev only: act as the user linked to this id.
+                tailscale_id = self.headers.get("X-Tailscale-Id")
+                if tailscale_id:
+                    return app.db.get_user_by_tailscale(tailscale_id)
+            return None
+
+        def proof_rate_limited(self, user_id):
+            now = time.time()
+            key = (user_id, self.client_address[0])
+            recent = [t for t in _proof_failures.get(key, [])
+                      if now - t < PROOF_FAILURE_WINDOW]
+            _proof_failures[key] = recent
+            return len(recent) >= PROOF_FAILURE_LIMIT
+
+        def note_proof_failure(self, user_id):
+            key = (user_id, self.client_address[0])
+            _proof_failures.setdefault(key, []).append(time.time())
+
+        def check_proof(self, user_id, proof):
+            """Vault proof with a failure throttle. Sends 429 and
+            returns None when throttled; True/False otherwise."""
+            if self.proof_rate_limited(user_id):
+                self.send_json(429, {"error": "too many failed "
+                                              "attempts; wait a bit"})
+                return None
+            ok = app.db.check_vault_proof(user_id, proof or "")
+            if not ok:
+                self.note_proof_failure(user_id)
+            return ok
+
+        def issue_session(self, user_id):
+            token, expires = app.db.create_session(user_id, self.client)
+            return {"session_token": token, "session_expires_at": expires}
+
+        def need_user(self):
+            user = self.current_user()
+            if user is None:
+                self.send_json(403, {"error": "unknown user"})
+            return user
+
+        def need_gallery(self):
+            if self.client != "gallery":
+                raise Denied("only the gallery client does this")
+
+        def parse_file_items(self, body, *, with_meta=False):
+            """Validate move/copy items: [{file_id, wrapped_file_key
+            (base64), encrypted_meta (base64, copy only, optional)}].
+            Returns (target_album_id, items) with keys decoded;
+            duplicates by file_id collapse to the first entry.
+            Raises ValueError on a malformed body (-> 400)."""
+            target = body.get("target_album_id")
+            raw_items = body.get("items")
+            if not isinstance(target, str) or not target:
+                raise ValueError("target_album_id required")
+            if not isinstance(raw_items, list):
+                raise ValueError("items must be a list")
+            items, seen = [], set()
+            for raw in raw_items:
+                if not isinstance(raw, dict):
+                    raise ValueError("each item must be an object")
+                file_id = raw.get("file_id")
+                if not isinstance(file_id, str) or not file_id:
+                    raise ValueError("file_id required per item")
+                if file_id in seen:
+                    continue
+                seen.add(file_id)
+                if not isinstance(raw.get("wrapped_file_key"), str):
+                    raise ValueError("wrapped_file_key required per item")
+                wrapped = b64d(raw.get("wrapped_file_key"))
+                if not wrapped:
+                    raise ValueError("wrapped_file_key required per item")
+                item = {"file_id": file_id, "wrapped_file_key": wrapped}
+                if with_meta:
+                    meta = raw.get("encrypted_meta")
+                    if meta is not None and not isinstance(meta, str):
+                        raise ValueError("encrypted_meta must be base64")
+                    item["meta_given"] = meta is not None
+                    item["encrypted_meta"] = b64d(meta)
+                items.append(item)
+            return target, items
+
+        def load_files(self, items):
+            """Fetch the source record per item; sends 404 and returns
+            None if any file does not exist."""
+            records = []
+            for item in items:
+                record = app.db.get_file(item["file_id"])
+                if record is None:
+                    self.send_json(404, {"error": "file not found",
+                                         "file_id": item["file_id"]})
+                    return None
+                records.append(record)
+            return records
+
+        def resolve_login_account(self, body):
+            """user_id from the picker, or exact first+last name.
+            Returns (account, error_response_sent)."""
+            selector = validate_login(body)
+            if selector.startswith("name:"):
+                first, last = selector[5:].split("\x1f", 1)
+                matches = app.db.get_users_by_name(first, last)
+                if not matches:
+                    self.send_json(404, {"error": "no account with this name"})
+                    return None, True
+                if len(matches) > 1:
+                    self.send_json(409, {
+                        "error": "ambiguous_name",
+                        "message": "more than one user has this name; "
+                                   "pick from the list",
+                        "users": [{"id": m["id"],
+                                   "first_name": m["first_name"],
+                                   "last_name": m["last_name"],
+                                   "fingerprint": m["fingerprint"]}
+                                  for m in matches]})
+                    return None, True
+                return matches[0], False
+            account = app.db.get_user(selector)
+            if account is None:
+                self.send_json(404, {"error": "no account with this id"})
+                return None, True
+            return account, False
+
+        def do_GET(self):
+            path = urlparse(self.path).path.strip("/").split("/")
+            try:
+                if path == ["health"]:
+                    return self.send_json(200, {"ok": True, "service": "gallery"})
+                if path == ["users"]:
+                    # Directory for the login picker and sharing by clear
+                    # name. Private gallery on a private network; names,
+                    # public keys and fingerprints only -- there is no
+                    # email/phone to expose.
+                    return self.send_json(
+                        200, {"users": [public(u) for u in app.db.list_users()]})
+                user = self.need_user()
+                if not user:
+                    return
+                if path == ["me"]:
+                    safe = {k: user[k] for k in (
+                        "id", "first_name", "last_name", "fingerprint")}
+                    return self.send_json(200, {"user": safe})
+                if path == ["albums"]:
+                    albums = app.db.list_albums_for_user(user["id"])
+                    if self.client == "ai":
+                        # The AI client never sees the default albums
+                        # (main/favorites/private); private exists
+                        # only in the gallery client's menu.
+                        albums = [a for a in albums
+                                  if a["kind"] not in DEFAULT_ALBUM_KINDS
+                                  and a["kind"] != "trash"]
+                    return self.send_json(200, {"albums": [public(a) for a in albums]})
+                if path == ["trash"]:
+                    if self.client != "gallery":
+                        raise Denied("only the gallery client sees trash")
+                    qs = parse_qs(urlparse(self.path).query)
+                    include_private = qs.get("include_private", ["0"])[0] == "1"
+                    files = app.db.list_trash(user["id"], include_private)
+                    return self.send_json(200, {"files": [public(f) for f in files]})
+                if len(path) == 3 and path[0] == "albums" and path[2] == "members":
+                    require(app.db, self.client, user["id"], path[1], "view")
+                    return self.send_json(
+                        200, {"members": app.db.list_members(path[1])})
+                if len(path) == 3 and path[0] == "albums" and path[2] == "files":
+                    require(app.db, self.client, user["id"], path[1], "view")
+                    files = app.db.list_files(path[1])
+                    return self.send_json(200, {"files": [public(f) for f in files]})
+                if len(path) == 3 and path[0] == "albums" and path[2] == "meta":
+                    if self.client != "gallery":
+                        raise Denied("only the gallery client manages albums")
+                    body = self.read_json()
+                    meta = b64d(body.get("encrypted_meta"))
+                    if not meta:
+                        return self.send_json(
+                            400, {"error": "encrypted_meta required"})
+                    album = app.db.update_album_meta(path[1], user["id"], meta)
+                    return self.send_json(200, {"album": public(album)})
+                if len(path) == 4 and path[0] == "files" and path[2] == "blob":
+                    record = app.db.get_file(path[1])
+                    if record is None:
+                        return self.send_json(404, {"error": "file not found"})
+                    require(app.db, self.client, user["id"],
+                            record["album_id"], "download")
+                    blob = app.db.get_blob(path[1], path[3])
+                    if blob is None:
+                        return self.send_json(404, {"error": "blob not found"})
+                    # CAS content never changes under its sha256, so
+                    # the phone may cache it forever (private: it is
+                    # still this user's encrypted photo). Permission
+                    # was checked above, before any 304.
+                    etag = f'"{blob["sha256"]}"'
+                    cache = "private, max-age=31536000, immutable"
+                    inm = (self.headers.get("If-None-Match") or "").strip()
+                    if inm in (etag, blob["sha256"], f'W/{etag}'):
+                        self.send_response(304)
+                        self.send_header("ETag", etag)
+                        self.send_header("Cache-Control", cache)
+                        self.end_headers()
+                        return
+                    data = app.blobs.get(blob["relative_path"])
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/octet-stream")
+                    self.send_header("Content-Length", str(len(data)))
+                    self.send_header("ETag", etag)
+                    self.send_header("Cache-Control", cache)
+                    self.end_headers()
+                    self.wfile.write(data)
+                    return
+                return self.send_json(404, {"error": "not found"})
+            except Denied as exc:
+                return self.send_json(403, {"error": str(exc)})
+
+        def do_POST(self):
+            path = urlparse(self.path).path.strip("/").split("/")
+            try:
+                body = self.read_json()
+                if path == ["users"]:
+                    # New-user intake. Password stays on the phone and
+                    # is rejected if sent. The connection's Tailscale
+                    # account is deliberately NOT linked: the family
+                    # shares one manually defined auth key for network
+                    # access, so binding it would collide every member
+                    # into the first account. Identity is this gallery
+                    # account; the vault proof is how the phone later
+                    # proves it is this user.
+                    fields = validate_new_user(body)
+                    vault = validate_vault(body)
+                    if app.identity == "local":
+                        # Tests/dev only: link the id the test will
+                        # present as X-Tailscale-Id. Production
+                        # ("account") never links the connection.
+                        fields["tailscale_id"] = (
+                            fields["tailscale_id"]
+                            or self.headers.get("X-Tailscale-Id"))
+                    else:
+                        fields["tailscale_id"] = None
+                    user, created = app.db.create_user(**fields)
+                    if vault is not None:
+                        # Opaque wraps made on the phone; the server
+                        # cannot open any of them. An identical retry
+                        # re-stores the same vault, never duplicates.
+                        app.db.set_vault(user["id"], vault)
+                    # Default albums (main, favorites, private) are
+                    # created with the user in the same transaction; an
+                    # identical retry returns the same ones, completing
+                    # any missing.
+                    out = {"user": public(user), "created": created,
+                           "default_albums": app.db.list_default_albums(
+                               user["id"])}
+                    if vault is not None and self.client in ("gallery", "ai"):
+                        # The phone just made this vault, so it has
+                        # already proven itself; hand it a session so
+                        # first setup does not need a second round trip.
+                        out.update(self.issue_session(user["id"]))
+                    return self.send_json(201 if created else 200, out)
+                if path == ["login"]:
+                    # Existing account, new device: pick the user by
+                    # name/id from the directory, return the vault
+                    # wraps, and let the phone open them with the
+                    # password or the paper recovery key. Neither is
+                    # ever sent here.
+                    account, failed = self.resolve_login_account(body)
+                    if failed:
+                        return
+                    vault = app.db.get_vault(account["id"])
+                    if vault is None:
+                        return self.send_json(409, {
+                            "error": "no_vault",
+                            "message": "account has no vault yet; it "
+                                       "cannot sign in until its owner "
+                                       "sets one up"})
+                    safe = {k: account[k] for k in (
+                        "id", "first_name", "last_name",
+                        "public_key", "fingerprint")}
+                    return self.send_json(200, {
+                        "user": public(safe),
+                        "vault": public_vault(vault),
+                        "default_albums": app.db.list_default_albums(
+                            account["id"])})
+                if path == ["session"]:
+                    # Sign-in to the gallery account. The phone picked
+                    # the user, opened the vault locally with that
+                    # user's own password (or recovery key), and sends
+                    # only the vault proof. The password, masterKey
+                    # and the Tailscale account play no part here.
+                    if self.client not in ("gallery", "ai"):
+                        raise Denied("unknown client")
+                    account, failed = self.resolve_login_account(body)
+                    if failed:
+                        return
+                    ok = self.check_proof(account["id"],
+                                          body.get("proof", ""))
+                    if ok is None:
+                        return
+                    if not ok:
+                        return self.send_json(
+                            403, {"error": "vault proof does not match"})
+                    out = self.issue_session(account["id"])
+                    out["user"] = {k: account[k] for k in (
+                        "id", "first_name", "last_name", "fingerprint")}
+                    return self.send_json(200, out)
+                if path == ["vault", "password"]:
+                    # After recovery-key login the phone sets a new
+                    # password wrap. Proof that it opened the vault is
+                    # HMAC(masterKey, ...) -- masterKey itself and the
+                    # new password never reach the server.
+                    account, failed = self.resolve_login_account(body)
+                    if failed:
+                        return
+                    ok = self.check_proof(account["id"],
+                                          body.get("proof", ""))
+                    if ok is None:
+                        return
+                    if not ok:
+                        return self.send_json(
+                            403, {"error": "vault proof does not match"})
+                    fields: dict = {}
+                    from .users import _wrap
+                    wrap = _wrap(body, "password_wrap", fields)
+                    if fields:
+                        raise ValidationError(fields)
+                    app.db.update_password_wrap(account["id"], wrap)
+                    # A new password kills every old session; the
+                    # phone asks for a fresh one with the same proof.
+                    app.db.revoke_user_sessions(account["id"])
+                    return self.send_json(200, {"ok": True})
+                user = self.need_user()
+                if not user:
+                    return
+                if path == ["vault", "complete"]:
+                    # Vault re-wrap from the signed-in phone. Identity
+                    # is the session's gallery account; replacing an
+                    # existing vault additionally requires the vault
+                    # proof. An account with no vault yet cannot get a
+                    # session, so it cannot complete one this way --
+                    # new accounts send the vault at signup instead
+                    # (there are no pre-vault accounts in production).
+                    self.need_gallery()
+                    vault = validate_vault(body)
+                    if vault is None:
+                        raise ValidationError(
+                            {"vault": "required object with wraps"})
+                    if app.db.get_vault(user["id"]) is not None:
+                        ok = self.check_proof(user["id"],
+                                              body.get("proof", ""))
+                        if ok is None:
+                            return
+                        if not ok:
+                            return self.send_json(
+                                403, {"error": "vault exists; proof "
+                                               "required to replace it"})
+                    app.db.set_vault(user["id"], vault)
+                    return self.send_json(200, {"ok": True})
+                if len(path) == 3 and path[0] == "files" and path[2] == "restore":
+                    self.need_gallery()
+                    record = app.db.get_file(path[1])
+                    if record is None:
+                        return self.send_json(404, {"error": "file not found"})
+                    require(app.db, self.client, user["id"],
+                            record["album_id"], "delete")
+                    app.db.restore_file(path[1])
+                    return self.send_json(200, {"ok": True})
+                if path == ["files", "move"]:
+                    # Speed stage: move between albums without
+                    # re-uploading. The phone re-wraps each fileKey
+                    # for the target albumKey; blobs (CAS) untouched.
+                    self.need_gallery()
+                    target, items = self.parse_file_items(body)
+                    records = self.load_files(items)
+                    if records is None:
+                        return
+                    for record in records:
+                        if record["deleted_at"] is not None:
+                            return self.send_json(409, {
+                                "error": "file is in trash",
+                                "file_id": record["id"]})
+                        require(app.db, self.client, user["id"],
+                                record["album_id"], "delete")
+                    require(app.db, self.client, user["id"],
+                            target, "upload")
+                    moved = app.db.move_files(target, [
+                        (i["file_id"], i["wrapped_file_key"])
+                        for i in items])
+                    return self.send_json(200, {"ok": True, "moved": moved})
+                if path == ["files", "copy"]:
+                    # Copy shares the physical CAS blobs: new file
+                    # rows in the target, blob rows pointing at the
+                    # same relative_paths, fileKey re-wrapped by the
+                    # phone for the target albumKey.
+                    self.need_gallery()
+                    target, items = self.parse_file_items(
+                        body, with_meta=True)
+                    records = self.load_files(items)
+                    if records is None:
+                        return
+                    for record in records:
+                        require(app.db, self.client, user["id"],
+                                record["album_id"], "download")
+                    require(app.db, self.client, user["id"],
+                            target, "upload")
+                    files = app.db.copy_files(target, user["id"], items)
+                    return self.send_json(
+                        200, {"ok": True,
+                              "files": [public(f) for f in files]})
+                if path == ["files", "trash"]:
+                    # Bulk soft-delete, one transaction.
+                    self.need_gallery()
+                    raw_ids = body.get("file_ids")
+                    if not isinstance(raw_ids, list) or not all(
+                            isinstance(f, str) and f for f in raw_ids):
+                        raise ValueError("file_ids must be a list of ids")
+                    file_ids = list(dict.fromkeys(raw_ids))
+                    records = self.load_files(
+                        [{"file_id": f} for f in file_ids])
+                    if records is None:
+                        return
+                    for record in records:
+                        require(app.db, self.client, user["id"],
+                                record["album_id"], "delete")
+                    trashed = app.db.trash_files(file_ids)
+                    return self.send_json(
+                        200, {"ok": True, "trashed": trashed})
+                if path == ["trash", "empty"]:
+                    if self.client != "gallery":
+                        raise Denied("only the gallery client empties trash")
+                    include_private = bool(body.get("include_private"))
+                    removed = 0
+                    for record in app.db.list_trash(user["id"], include_private):
+                        for blob in app.db.delete_file_permanent(record["id"]):
+                            app.blobs.delete(blob["relative_path"])
+                        removed += 1
+                    return self.send_json(200, {"ok": True, "removed": removed})
+                if path == ["albums"]:
+                    kind = body.get("kind", "regular")
+                    if kind in DEFAULT_ALBUM_KINDS or kind == "trash":
+                        return self.send_json(400, {"error":
+                            f"album kind {kind!r} cannot be created "
+                            "manually; main, favorites and private are "
+                            "default albums created with the user, and "
+                            "only regular (or ai) albums are manual"})
+                    if kind not in ("regular", "ai"):
+                        return self.send_json(
+                            400, {"error": f"unknown album kind {kind!r}"})
+                    if self.client == "ai" and kind not in ("regular", "ai"):
+                        raise Denied(
+                            "ai client may only create regular/ai albums")
+                    album = app.db.create_album(
+                        user["id"], body.get("kind", "regular"),
+                        b64d(body.get("encrypted_meta")),
+                        b64d(body.get("wrapped_album_key")))
+                    return self.send_json(201, {"album": public(album)})
+                if len(path) == 3 and path[0] == "albums" and path[2] == "members":
+                    self.need_gallery()
+                    require(app.db, self.client, user["id"], path[1], "share")
+                    member = app.db.add_member(
+                        path[1], body["user_id"], user["id"],
+                        b64d(body.get("wrapped_album_key")),
+                        bool(body.get("can_upload")), bool(body.get("can_download", True)))
+                    return self.send_json(201, {"member": public(member)})
+                if len(path) == 3 and path[0] == "albums" and path[2] == "files":
+                    require(app.db, self.client, user["id"], path[1], "upload")
+                    # Idempotent upload: with a client_upload_id, a
+                    # retry returns the already-created file (200)
+                    # instead of making a duplicate row.
+                    cuid = body.get("client_upload_id")
+                    if cuid is not None and (
+                            not isinstance(cuid, str) or not cuid):
+                        raise ValueError(
+                            "client_upload_id must be a non-empty string")
+                    if cuid:
+                        existing = app.db.find_file_by_client_upload(
+                            path[1], cuid)
+                        if existing is not None:
+                            return self.send_json(
+                                200, {"file": public(existing)})
+                    record, created = app.db.create_file_idempotent(
+                        path[1], user["id"], int(body["size_encrypted"]),
+                        body["sha256"], b64d(body["wrapped_file_key"]),
+                        b64d(body.get("encrypted_meta")), cuid)
+                    return self.send_json(
+                        201 if created else 200, {"file": public(record)})
+                return self.send_json(404, {"error": "not found"})
+            except ValidationError as exc:
+                return self.send_json(
+                    400, {"error": "validation", "fields": exc.fields})
+            except ConflictError as exc:
+                return self.send_json(409, {"error": str(exc)})
+            except (Denied, DefaultAlbumError) as exc:
+                return self.send_json(403, {"error": str(exc)})
+            except (KeyError, ValueError) as exc:
+                return self.send_json(400, {"error": str(exc)})
+
+        def do_PUT(self):
+            path = urlparse(self.path).path.strip("/").split("/")
+            try:
+                user = self.need_user()
+                if not user:
+                    return
+                if len(path) == 3 and path[0] == "albums" and path[2] == "key":
+                    # First open of an encrypted album: the phone
+                    # generated albumKey and stores only its wrap
+                    # (masterKey, or the private album's special
+                    # passphrase). Owner only, gallery client only;
+                    # the server cannot open the wrap.
+                    if self.client != "gallery":
+                        raise Denied("only the gallery client sets album keys")
+                    body = self.read_json()
+                    wrapped = b64d(body.get("wrapped_album_key"))
+                    if not wrapped:
+                        return self.send_json(
+                            400, {"error": "wrapped_album_key required"})
+                    album = app.db.set_album_key(
+                        path[1], user["id"], wrapped,
+                        b64d(body.get("encrypted_meta")))
+                    return self.send_json(200, {"album": public(album)})
+                if len(path) == 3 and path[0] == "albums" and path[2] == "meta":
+                    if self.client != "gallery":
+                        raise Denied("only the gallery client manages albums")
+                    body = self.read_json()
+                    meta = b64d(body.get("encrypted_meta"))
+                    if not meta:
+                        return self.send_json(
+                            400, {"error": "encrypted_meta required"})
+                    album = app.db.update_album_meta(path[1], user["id"], meta)
+                    return self.send_json(200, {"album": public(album)})
+                if len(path) == 4 and path[0] == "files" and path[2] == "blob":
+                    record = app.db.get_file(path[1])
+                    if record is None:
+                        return self.send_json(404, {"error": "file not found"})
+                    require(app.db, self.client, user["id"],
+                            record["album_id"], "upload")
+                    if path[3] not in ("original", "thumb200", "thumb800",
+                                       "thumb1600", "meta"):
+                        return self.send_json(400, {"error": "unknown blob kind"})
+                    length = int(self.headers.get("Content-Length") or 0)
+                    raw = self.rfile.read(length)
+                    expected = self.headers.get("X-Sha256")
+                    if "application/json" in (
+                            self.headers.get("Content-Type") or ""):
+                        # AI app bridge can only send text bodies, so it
+                        # uploads the same opaque blob base64-wrapped.
+                        payload = json.loads(raw or b"{}")
+                        data = b64d(payload.get("data"))
+                        if data is None:
+                            return self.send_json(
+                                400, {"error": "data required"})
+                        expected = expected or payload.get("sha256")
+                    else:
+                        data = raw
+                    rel, digest = app.blobs.put(
+                        record["album_id"], path[1], path[3], data, expected)
+                    blob = app.db.add_blob(path[1], path[3], rel, len(data), digest)
+                    return self.send_json(201, {"blob": public(blob)})
+                return self.send_json(404, {"error": "not found"})
+            except (Denied, DefaultAlbumError) as exc:
+                return self.send_json(403, {"error": str(exc)})
+            except ConflictError as exc:
+                return self.send_json(409, {"error": str(exc)})
+            except ValueError as exc:
+                code = 404 if "not found" in str(exc) else 422
+                return self.send_json(code, {"error": str(exc)})
+
+        def do_DELETE(self):
+            path = urlparse(self.path).path.strip("/").split("/")
+            try:
+                if path == ["session"]:
+                    # Sign-out: revoke this token. Idempotent -- an
+                    # already-dead token is still "signed out".
+                    app.db.revoke_session(self.bearer_token())
+                    return self.send_json(200, {"ok": True})
+                user = self.need_user()
+                if not user:
+                    return
+                if len(path) == 3 and path[0] == "files" and path[2] == "permanent":
+                    self.need_gallery()
+                    record = app.db.get_file(path[1])
+                    if record is None:
+                        return self.send_json(404, {"error": "file not found"})
+                    require(app.db, self.client, user["id"],
+                            record["album_id"], "delete")
+                    for blob in app.db.delete_file_permanent(path[1]):
+                        app.blobs.delete(blob["relative_path"])
+                    return self.send_json(200, {"ok": True})
+                if len(path) == 2 and path[0] == "files":
+                    record = app.db.get_file(path[1])
+                    if record is None:
+                        return self.send_json(404, {"error": "file not found"})
+                    require(app.db, self.client, user["id"],
+                            record["album_id"], "delete")
+                    app.db.soft_delete_file(path[1])
+                    return self.send_json(200, {"ok": True})
+                if len(path) == 4 and path[0] == "albums" and path[2] == "members":
+                    self.need_gallery()
+                    require(app.db, self.client, user["id"], path[1], "share")
+                    app.db.remove_member(path[1], path[3])
+                    return self.send_json(200, {"ok": True})
+                if len(path) == 2 and path[0] == "albums":
+                    # Undo of a ZIP upload: delete an album it created,
+                    # once its photos are gone. Gallery client only,
+                    # owner-only (require "delete"), empty albums only
+                    # (409 while files remain, default albums refused).
+                    if self.client != "gallery":
+                        raise Denied(
+                            "only the gallery client deletes albums")
+                    require(app.db, self.client, user["id"],
+                            path[1], "delete")
+                    app.db.delete_album(path[1], user["id"])
+                    return self.send_json(200, {"ok": True})
+                return self.send_json(404, {"error": "not found"})
+            except (Denied, DefaultAlbumError) as exc:
+                return self.send_json(403, {"error": str(exc)})
+            except ConflictError as exc:
+                return self.send_json(409, {"error": str(exc)})
+            except ValueError as exc:
+                code = 404 if "not found" in str(exc) else 422
+                return self.send_json(code, {"error": str(exc)})
+
+    return Handler
+
+
+def serve(data_dir, host="127.0.0.1", port=8878, https=False,
+          certfile=None, keyfile=None, identity="local"):
+    """HTTPS off by default, per David's decision."""
+    app = App(data_dir, identity=identity)
+    httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    if https:
+        if not certfile or not keyfile:
+            raise ValueError("https requires certfile and keyfile")
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        ctx.load_cert_chain(certfile, keyfile)
+        httpd.socket = ctx.wrap_socket(httpd.socket, server_side=True)
+    return httpd
+
+
+if __name__ == "__main__":
+    import os
+    data = os.environ.get("GALLERY_DATA") or os.environ.get("GALLERY_REFACTOR_DATA", "../data")
+    server = serve(data, host=os.environ.get("HOST", "127.0.0.1"),
+                   port=int(os.environ.get("PORT", "8878")),
+                   https=os.environ.get("HTTPS") == "1",
+                   certfile=os.environ.get("CERTFILE"),
+                   keyfile=os.environ.get("KEYFILE"),
+                   identity=os.environ.get("IDENTITY", "local"))
+    print(f"gallery on {server.server_address}, https="
+          f"{os.environ.get('HTTPS') == '1'}, "
+          f"identity={os.environ.get('IDENTITY', 'local')}")
+    server.serve_forever()
