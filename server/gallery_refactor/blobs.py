@@ -1,0 +1,158 @@
+"""Encrypted blob storage, content-addressed (CAS). Ids/hashes only on
+disk; content is opaque.
+
+Layout (speed stage, 2026-12-24): every blob lives at
+``blobs/aa/bb/<sha256>.enc`` where sha256 is the hash of the
+ciphertext and aa/bb are its first 2+2 hex chars (sharding). The same
+ciphertext is stored once no matter how many file/blob rows point at
+it (dedup), so copy between albums shares the physical blob and move
+does not touch blobs at all. A physical file may only be deleted when
+no blobs row references its relative_path any more (the DB layer
+decides that; see GalleryDB.delete_file_permanent).
+
+Old layout was ``blobs/<album_id>/<file_id>[-suffix].enc``;
+migrate_to_cas() moves existing rows/files to CAS on server startup,
+idempotently and without losing a file that is missing on disk.
+"""
+from __future__ import annotations
+
+import hashlib
+import re
+import shutil
+import sys
+import uuid
+from pathlib import Path
+
+_SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def cas_relative_path(sha256: str) -> str:
+    if not _SHA256_RE.match(sha256 or ""):
+        raise ValueError("sha256 must be 64 lowercase hex chars")
+    return f"blobs/{sha256[0:2]}/{sha256[2:4]}/{sha256}.enc"
+
+
+def is_cas_path(relative_path: str, sha256: str | None = None) -> bool:
+    if sha256 is not None:
+        return relative_path == cas_relative_path(sha256) \
+            if _SHA256_RE.match(sha256 or "") else False
+    parts = (relative_path or "").split("/")
+    return (len(parts) == 4 and parts[0] == "blobs"
+            and parts[3].endswith(".enc")
+            and bool(_SHA256_RE.match(parts[3][:-4]))
+            and parts[1] == parts[3][0:2] and parts[2] == parts[3][2:4])
+
+
+class BlobStore:
+    def __init__(self, root: str | Path):
+        self.root = Path(root)
+        self.root.mkdir(parents=True, exist_ok=True)
+
+    def path_for(self, relative_path: str) -> Path:
+        path = (self.root / relative_path).resolve()
+        if self.root.resolve() not in path.parents:
+            raise ValueError("path escapes blob root")
+        return path
+
+    def exists(self, relative_path: str) -> bool:
+        return self.path_for(relative_path).is_file()
+
+    def put(self, album_id: str, file_id: str, kind: str, data: bytes,
+            expected_sha256: str | None = None) -> tuple[str, str]:
+        """Store ciphertext at its CAS path. album/file/kind no longer
+        decide the path (kept in the signature for callers); identical
+        content already on disk is not written again (dedup)."""
+        digest = hashlib.sha256(data).hexdigest()
+        if expected_sha256 and digest != expected_sha256:
+            raise ValueError("sha256 mismatch")
+        rel = cas_relative_path(digest)
+        path = self.path_for(rel)
+        if path.is_file() and path.stat().st_size == len(data):
+            return rel, digest
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
+        try:
+            tmp.write_bytes(data)
+            tmp.replace(path)
+        finally:
+            tmp.unlink(missing_ok=True)
+        return rel, digest
+
+    def get(self, relative_path: str) -> bytes:
+        return self.path_for(relative_path).read_bytes()
+
+    def delete(self, relative_path: str) -> None:
+        """Delete the physical file. Callers must first make sure no
+        blobs row references relative_path any more."""
+        path = self.path_for(relative_path)
+        path.unlink(missing_ok=True)
+        # Prune now-empty shard/album dirs, best effort, never root.
+        parent = path.parent
+        while parent != self.root.resolve() and \
+                self.root.resolve() in parent.parents:
+            try:
+                parent.rmdir()
+            except OSError:
+                break
+            parent = parent.parent
+
+
+def migrate_to_cas(db, store: BlobStore) -> dict:
+    """Move every blobs row to its CAS path. Idempotent; runs on
+    startup. A row whose file is missing on disk is skipped and
+    logged (never dropped). The old physical file is deleted only
+    after all rows moved and only if no row references it any more,
+    so a crash mid-migration leaves both copies and the next startup
+    finishes the job."""
+    stats = {"rows": 0, "already_cas": 0, "migrated": 0,
+             "missing": 0, "old_deleted": 0}
+    old_paths: set[str] = set()
+    for row in db.list_all_blobs():
+        stats["rows"] += 1
+        rel, sha = row["relative_path"], row["sha256"]
+        if is_cas_path(rel, sha):
+            stats["already_cas"] += 1
+            if not store.exists(rel):
+                stats["missing"] += 1
+                print(f"blob migration: CAS file missing on disk, "
+                      f"kept row: {rel}", file=sys.stderr)
+            continue
+        if not _SHA256_RE.match(sha or ""):
+            stats["missing"] += 1
+            print(f"blob migration: bad sha256 in row, skipped: {rel}",
+                  file=sys.stderr)
+            continue
+        src = store.path_for(rel)
+        if not src.is_file():
+            stats["missing"] += 1
+            print(f"blob migration: file missing on disk, "
+                  f"skipped row: {rel}", file=sys.stderr)
+            continue
+        dst_rel = cas_relative_path(sha)
+        dst = store.path_for(dst_rel)
+        if dst.is_file():
+            if dst.stat().st_size != row["size"]:
+                stats["missing"] += 1
+                print(f"blob migration: CAS target exists with wrong "
+                      f"size, skipped row: {rel} -> {dst_rel}",
+                      file=sys.stderr)
+                continue
+            # Same content already stored (dedup): just repoint.
+        else:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(dst.name + f".{uuid.uuid4().hex}.tmp")
+            try:
+                shutil.copyfile(src, tmp)
+                tmp.replace(dst)
+            finally:
+                tmp.unlink(missing_ok=True)
+        db.update_blob_path(row["id"], dst_rel)
+        stats["migrated"] += 1
+        old_paths.add(rel)
+    for rel in old_paths:
+        if db.count_blob_path(rel) == 0:
+            store.delete(rel)
+            stats["old_deleted"] += 1
+    if stats["migrated"] or stats["missing"]:
+        print(f"blob CAS migration: {stats}", file=sys.stderr)
+    return stats
