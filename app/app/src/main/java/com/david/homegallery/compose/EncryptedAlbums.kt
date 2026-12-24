@@ -4,6 +4,8 @@ import android.app.Activity
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.media.ExifInterface
 import android.net.Uri
 import android.provider.OpenableColumns
 import android.util.Base64
@@ -72,6 +74,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.net.HttpURLConnection
 import java.net.URL
@@ -561,6 +564,24 @@ object EncryptedApi {
             val cipher = getBytes(ctx, "/files/${file.id}/blob/$kind")
             return withContext(Dispatchers.Default) {
                 EncryptedCrypto.decrypt(fileKey, cipher)
+            }
+        } finally {
+            fileKey.fill(0)
+        }
+    }
+
+    /** החלפת ממוזערות קיימות (תיקון כיוון EXIF לישנות). */
+    suspend fun replaceThumbs(
+        ctx: Context, file: EncFile, albumKey: ByteArray,
+        thumbs: Map<String, ByteArray>
+    ) {
+        val fileKey = EncryptedCrypto.decrypt(albumKey, file.wrappedFileKey)
+        try {
+            for ((kind, plain) in thumbs) {
+                val enc = withContext(Dispatchers.Default) {
+                    EncryptedCrypto.encrypt(fileKey, plain)
+                }
+                putBytes(ctx, "/files/${file.id}/blob/$kind", enc)
             }
         } finally {
             fileKey.fill(0)
@@ -1551,21 +1572,60 @@ private fun PrivateAlbumDialog(
     )
 }
 
-/** ממוזערות JPEG בטלפון לפני הצפנה: 200/800/1600 לפי צד ארוך. */
+/** כיוון EXIF מהמקור; NORMAL כשאין/לא קריא. */
+fun exifOrientation(original: ByteArray): Int = runCatching {
+    ExifInterface(ByteArrayInputStream(original)).getAttributeInt(
+        ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
+}.getOrDefault(ExifInterface.ORIENTATION_NORMAL)
+
+/** החלת כיוון EXIF מלא (סיבוב + שיקוף) על ביטמפ מפוענח. */
+fun applyExifOrientation(bmp: Bitmap, orientation: Int): Bitmap {
+    val matrix = Matrix()
+    when (orientation) {
+        ExifInterface.ORIENTATION_FLIP_HORIZONTAL -> matrix.postScale(-1f, 1f)
+        ExifInterface.ORIENTATION_ROTATE_180 -> matrix.postRotate(180f)
+        ExifInterface.ORIENTATION_FLIP_VERTICAL -> matrix.postScale(1f, -1f)
+        ExifInterface.ORIENTATION_TRANSPOSE -> {
+            matrix.postRotate(90f); matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_90 -> matrix.postRotate(90f)
+        ExifInterface.ORIENTATION_TRANSVERSE -> {
+            matrix.postRotate(270f); matrix.postScale(-1f, 1f)
+        }
+        ExifInterface.ORIENTATION_ROTATE_270 -> matrix.postRotate(270f)
+        else -> return bmp
+    }
+    val out = Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
+    if (out !== bmp) bmp.recycle()
+    return out
+}
+
+/**
+ * ממוזערות JPEG בטלפון לפני הצפנה: 200/800/1600 לפי צד ארוך,
+ * מסובבות לפי EXIF כך שהתצוגה נכונה. רוחב/גובה מוחזרים הם
+ * מידות התצוגה (אחרי סיבוב), לא מידות החיישן הגולמיות.
+ */
 fun makeEncryptedThumbs(
     original: ByteArray
 ): Triple<Map<String, ByteArray>, Int, Int> {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(original, 0, original.size, bounds)
-    val width = bounds.outWidth
-    val height = bounds.outHeight
-    if (width <= 0 || height <= 0) return Triple(emptyMap(), 0, 0)
+    val rawWidth = bounds.outWidth
+    val rawHeight = bounds.outHeight
+    if (rawWidth <= 0 || rawHeight <= 0) return Triple(emptyMap(), 0, 0)
+    val orientation = exifOrientation(original)
+    val swaps = orientation in listOf(
+        ExifInterface.ORIENTATION_TRANSPOSE, ExifInterface.ORIENTATION_ROTATE_90,
+        ExifInterface.ORIENTATION_TRANSVERSE, ExifInterface.ORIENTATION_ROTATE_270)
+    val width = if (swaps) rawHeight else rawWidth
+    val height = if (swaps) rawWidth else rawHeight
     var sample = 1
-    while (maxOf(width, height) / (sample * 2) >= 1600) sample *= 2
-    val decoded = BitmapFactory.decodeByteArray(
+    while (maxOf(rawWidth, rawHeight) / (sample * 2) >= 1600) sample *= 2
+    val decodedRaw = BitmapFactory.decodeByteArray(
         original, 0, original.size,
         BitmapFactory.Options().apply { inSampleSize = sample }
     ) ?: return Triple(emptyMap(), width, height)
+    val decoded = applyExifOrientation(decodedRaw, orientation)
     val thumbs = mutableMapOf<String, ByteArray>()
     for ((kind, target) in listOf(
         "thumb200" to 200, "thumb800" to 800, "thumb1600" to 1600
