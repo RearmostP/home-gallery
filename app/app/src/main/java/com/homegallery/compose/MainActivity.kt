@@ -2454,7 +2454,7 @@ private fun SettingsContent(
         }
         item {
             SettingsGroup("אודות") {
-                SettingsRow("גרסה", "1.7.0 · Kotlin Compose")
+                SettingsRow("גרסה", appVersionName(LocalContext.current))
             }
         }
     }
