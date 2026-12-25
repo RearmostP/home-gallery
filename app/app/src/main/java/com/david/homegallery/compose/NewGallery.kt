@@ -876,6 +876,16 @@ private fun SettingsAccountHeader(name: String, onClick: () -> Unit) {
     }
 }
 
+/** גרסת האפליקציה כפי שהיא מותקנת בפועל (versionName מהחבילה),
+ *  כדי שהממשק לא יציג מספר ישן שנכתב קשיח בקוד. */
+internal fun appVersionName(context: android.content.Context): String =
+    try {
+        context.packageManager
+            .getPackageInfo(context.packageName, 0).versionName ?: "—"
+    } catch (e: Exception) {
+        "—"
+    }
+
 @Composable
 fun NewGalleryApp(onSignOut: () -> Unit) {
     val context = LocalContext.current
@@ -2548,7 +2558,7 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                 }
                                 SettingsPage.About -> item {
                                     SettingsGroup("אודות", topPadding = 8.dp) {
-                                        SettingsRow("גרסה", "1.20.1")
+                                        SettingsRow("גרסה", appVersionName(context))
                                     }
                                 }
                             }
