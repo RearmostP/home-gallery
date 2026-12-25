@@ -2688,13 +2688,21 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                     if (openAlbum.isShared) " · משותף" else "",
                                     color = NDim, fontSize = 13.sp)
                             }
+                            if (openAlbum.canUpload &&
+                                openAlbum.kind != "favorites") {
+                                NGlassButton(Icons.Outlined.CloudUpload,
+                                    "העלה תמונה") {
+                                    startUpload(openAlbum)
+                                }
+                                Spacer(Modifier.width(8.dp))
+                            }
                             NGlassButton(Icons.Outlined.MoreVert,
                                 "ניהול אלבום") { manageId = openAlbum.id }
                         }
                         if (items.isEmpty() && !loading) {
                             Box(Modifier.fillMaxSize(), Alignment.Center) {
                                 Text("אין כאן תמונות עדיין.\n" +
-                                    "אפשר להוסיף תמונה מניהול האלבום.",
+                                    "אפשר להעלות תמונה בכפתור ההעלאה למעלה.",
                                     color = NDim, textAlign = TextAlign.Center)
                             }
                         } else {
@@ -2821,6 +2829,13 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                             Text("תמונות", color = NTxt, fontSize = 24.sp,
                                 fontWeight = FontWeight.Bold,
                                 modifier = Modifier.weight(1f))
+                            NGlassButton(Icons.Outlined.CloudUpload,
+                                "העלה תמונה") {
+                                startUpload(albums.firstOrNull {
+                                    it.kind == "main"
+                                })
+                            }
+                            Spacer(Modifier.width(8.dp))
                             NGlassButton(Icons.Outlined.Search, "חיפוש") {
                                 searchOpen = !searchOpen
                                 if (!searchOpen) query = ""
@@ -2858,7 +2873,7 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                             items.isEmpty() ->
                                 Box(Modifier.fillMaxSize(), Alignment.Center) {
                                     Text("אין תמונות עדיין.\n" +
-                                        "אפשר להעלות מההגדרות.",
+                                        "אפשר להעלות תמונה בכפתור ההעלאה למעלה.",
                                         color = NDim,
                                         textAlign = TextAlign.Center)
                                 }
