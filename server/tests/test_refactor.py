@@ -1941,6 +1941,64 @@ class Hardening20261226Test(unittest.TestCase):
         with urllib.request.urlopen(req) as resp:
             self.assertEqual(resp.read(), data)
 
+    def test_json_blob_escapes_and_urlsafe(self):
+        # Regression (2026-12-26): the streaming JSON-blob reader
+        # rejected legal JSON escapes inside data (\/, \n) and
+        # URL-safe base64, where json.loads + b64decode accepted
+        # them. Every spelling must store the identical bytes.
+        base = self.start(identity="local")
+        code, out = self.call(base, "POST", "/users", {
+            "tailscale_id": "ts-esc", "first_name": "RearmostP",
+            "last_name": "לוי", "public_key": b64(b"p" * 32)})
+        self.assertEqual(code, 201)
+        auth = {"X-Tailscale-Id": "ts-esc", "X-Client": "gallery"}
+        code, out = self.call(base, "POST", "/albums",
+                              {"kind": "regular"}, auth)
+        album_id = out["album"]["id"]
+        # Produces both '+' and '/' in standard base64.
+        data = bytes(range(256)) * 40
+        digest = hashlib.sha256(data).hexdigest()
+        code, out = self.call(base, "POST",
+                              f"/albums/{album_id}/files", {
+                                  "size_encrypted": len(data),
+                                  "sha256": digest,
+                                  "wrapped_file_key": b64(b"wrap")},
+                              auth)
+        file_id = out["file"]["id"]
+        encoded = base64.b64encode(data)
+        self.assertIn(b"+", encoded)
+        self.assertIn(b"/", encoded)
+        variants = {
+            "original": encoded,  # plain, no escapes
+            "thumb200": encoded.replace(b"/", rb"\/"),
+            # Escaped newlines/tabs between groups, plus one
+            # slash written as a unicode escape.
+            "thumb800": rb"\n".join(
+                encoded[i:i + 76]
+                for i in range(0, len(encoded), 76)
+            ).replace(b"/", rb"\/", 1).replace(
+                b"+", rb"\u002b", 1) + rb"\t",
+            "thumb1600": base64.urlsafe_b64encode(data),
+        }
+        for kind, payload in variants.items():
+            with self.subTest(kind=kind):
+                body = (b'{"data": "' + payload +
+                        b'", "sha256": "' + digest.encode() + b'"}')
+                code, out = self.call(
+                    base, "PUT", f"/files/{file_id}/blob/{kind}",
+                    headers={**auth,
+                             "Content-Type": "application/json"},
+                    raw=body)
+                self.assertEqual(code, 201, out)
+                self.assertEqual(out["blob"]["size"], len(data))
+                self.assertEqual(out["blob"]["sha256"], digest)
+                req = urllib.request.Request(
+                    base + f"/files/{file_id}/blob/{kind}")
+                for k, v in auth.items():
+                    req.add_header(k, v)
+                with urllib.request.urlopen(req) as resp:
+                    self.assertEqual(resp.read(), data)
+
     def test_request_threads_close_sqlite_connections(self):
         if not Path("/proc/self/fd").exists():
             self.skipTest("needs /proc")
