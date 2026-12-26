@@ -109,6 +109,87 @@ def b64e(value):
     return base64.b64encode(value).decode() if isinstance(value, (bytes, bytearray)) else value
 
 
+# JSON string escapes (RFC 8259): a client may legally write the
+# base64 '/' as \/, embed \n line breaks, or use \uXXXX for any
+# character. The streaming blob reader must decode those exactly
+# like json.loads did, without holding the whole body in RAM.
+_JSON_ESCAPES = {
+    ord('"'): b'"', ord("\\"): b"\\", ord("/"): b"/",
+    ord("b"): b"\b", ord("f"): b"\f", ord("n"): b"\n",
+    ord("r"): b"\r", ord("t"): b"\t",
+}
+# URL-safe base64 (- and _) is accepted and mapped to the standard
+# alphabet: the sha256 check still verifies the decoded content,
+# so accepting both spellings cannot store different bytes.
+_B64_TRANSLATE = bytes.maketrans(b"-_", b"+/")
+_B64_WHITESPACE = b" \t\r\n\x0b\x0c"
+_B64_INVALID = re.compile(rb"[^A-Za-z0-9+/=]")
+_JSON_SPECIAL = re.compile(rb'["\\]')
+_HEX4 = re.compile(rb"[0-9a-fA-F]{4}\Z")
+
+
+def _clean_b64_chunk(chunk: bytes) -> bytes:
+    cleaned = chunk.translate(_B64_TRANSLATE, delete=_B64_WHITESPACE)
+    if _B64_INVALID.search(cleaned):
+        raise ValueError("invalid base64 in data")
+    return cleaned
+
+
+def _json_data_b64_chunks(mm, start: int):
+    """Yield cleaned base64 chunks from the JSON string at ``start``
+    in the mmap ``mm`` (just past its opening quote), decoding JSON
+    escapes as they are met. Only one slice is in heap at a time.
+    Raises ValueError on an unterminated string, a bad escape, or a
+    character that is not base64/whitespace once unescaped."""
+    pos = start
+    while True:
+        special = _JSON_SPECIAL.search(mm, pos)
+        if special is None:
+            raise ValueError("unterminated data string")
+        idx = special.start()
+        # Plain run up to the next quote/backslash, in slices so a
+        # huge unescaped string is never copied whole.
+        while pos < idx:
+            step = min(65536, idx - pos)
+            cleaned = _clean_b64_chunk(mm[pos:pos + step])
+            pos += step
+            if cleaned:
+                yield cleaned
+        if mm[idx] == ord('"'):
+            return
+        # Backslash escape.
+        if idx + 1 >= len(mm):
+            raise ValueError("unterminated data string")
+        esc = mm[idx + 1]
+        if esc in _JSON_ESCAPES:
+            raw = _JSON_ESCAPES[esc]
+            pos = idx + 2
+        elif esc == ord("u"):
+            hex_digits = mm[idx + 2:idx + 6]
+            if not _HEX4.match(hex_digits):
+                raise ValueError("invalid \\u escape in data")
+            code = int(hex_digits, 16)
+            pos = idx + 6
+            if 0xD800 <= code <= 0xDBFF:
+                # High surrogate: only valid paired with \uDC00-DFFF.
+                low_hex = mm[pos + 2:pos + 6]
+                if mm[pos:pos + 2] != b"\\u" or not _HEX4.match(low_hex):
+                    raise ValueError("unpaired surrogate in data")
+                low = int(low_hex, 16)
+                if not 0xDC00 <= low <= 0xDFFF:
+                    raise ValueError("unpaired surrogate in data")
+                code = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00)
+                pos += 6
+            elif 0xDC00 <= code <= 0xDFFF:
+                raise ValueError("unpaired surrogate in data")
+            raw = chr(code).encode("utf-8")
+        else:
+            raise ValueError("invalid escape in data")
+        cleaned = _clean_b64_chunk(raw)
+        if cleaned:
+            yield cleaned
+
+
 def public(row: dict) -> dict:
     return {k: b64e(v) for k, v in row.items()}
 
@@ -205,7 +286,12 @@ def make_handler(app: App):
             mmap it (page cache, not heap), locate the data string,
             and base64-decode it in aligned slices into a second
             temp file that BlobStore.put_stream then hashes/stores
-            in chunks. Peak heap is one slice. Returns
+            in chunks. JSON escapes inside data (slash, newline,
+            unicode escapes)
+            are decoded while scanning, and URL-safe base64 (-/_)
+            is accepted and mapped to the standard alphabet; the
+            sha256 check verifies the decoded bytes either way.
+            Peak heap is one slice. Returns
             (relative_path, digest, size), or None when the JSON
             carries no data field."""
             length = self.content_length(MAX_BLOB_JSON_BYTES,
@@ -224,8 +310,7 @@ def make_handler(app: App):
                     return None
                 with mmap.mmap(spool.fileno(), 0,
                                access=mmap.ACCESS_READ) as mm:
-                    match = re.search(
-                        rb'"data"\s*:\s*"([A-Za-z0-9+/=\s]*)"', mm)
+                    match = re.search(rb'"data"\s*:\s*"', mm)
                     if match is None:
                         return None
                     sha_match = re.search(
@@ -233,20 +318,22 @@ def make_handler(app: App):
                     expected = expected_sha256 or (
                         sha_match.group(1).decode()
                         if sha_match else None)
-                    start, end = match.span(1)
                     with tempfile.TemporaryFile() as decoded:
                         size = 0
                         pending = bytearray()
-                        pos = start
-                        while pos < end:
-                            step = min(4 * 16384, end - pos)
-                            pending += re.sub(
-                                rb"\s+", b"", mm[pos:pos + step])
-                            pos += step
+                        # Scan the data string in place, decoding
+                        # JSON escapes (\/, \n, \uXXXX, ...) and
+                        # mapping URL-safe -/_ as chunks arrive;
+                        # the string itself is never copied whole.
+                        for chunk in _json_data_b64_chunks(
+                                mm, match.end()):
+                            pending += chunk
+                            if len(pending) < 65536:
+                                continue
                             # Decode only whole 4-char groups; the
                             # tail (with any padding) stays pending.
                             whole = len(pending) // 4 * 4
-                            if pos < end and whole == len(pending):
+                            if whole == len(pending):
                                 whole -= 4  # padding may still come
                             if whole > 0:
                                 raw = base64.b64decode(
