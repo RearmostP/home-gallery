@@ -1627,5 +1627,197 @@ class SharingTest(unittest.TestCase):
                 self.assertEqual(code, 403, album["kind"])
 
 
+class Hardening20261226Test(unittest.TestCase):
+    """Regression tests for the 2026-12-26 review fixes."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def start(self, name="srv", identity="account"):
+        httpd = serve(Path(self.tmp.name) / name, port=0,
+                      identity=identity)
+        thread = threading.Thread(target=httpd.serve_forever,
+                                  daemon=True)
+        thread.start()
+        self.addCleanup(httpd.shutdown)
+        return f"http://127.0.0.1:{httpd.server_address[1]}"
+
+    @staticmethod
+    def call(base, method, path, body=None, headers=None, raw=None):
+        data = raw if raw is not None else (
+            json.dumps(body).encode() if body is not None else None)
+        req = urllib.request.Request(base + path, data=data,
+                                     method=method)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        try:
+            with urllib.request.urlopen(req) as resp:
+                payload = resp.read()
+                return resp.status, (json.loads(payload)
+                                     if payload else {})
+        except urllib.error.HTTPError as exc:
+            payload = exc.read()
+            return exc.code, (json.loads(payload) if payload else {})
+
+    @staticmethod
+    def vault(master: bytes, tag: bytes):
+        proof = hmac.new(master, b"gallery-vault-proof-v1",
+                         hashlib.sha256).hexdigest()
+        return proof, {
+            "password_wrap": {"wrapped": b64(tag * 8),
+                              "salt": b64(b"s" * 16),
+                              "kdf_params": None},
+            "recovery_wrap": {"wrapped": b64(tag * 8),
+                              "salt": b64(b"r" * 16),
+                              "kdf_params": None},
+            "identity_wrapped": b64(tag * 8),
+            "verifier_hash": hashlib.sha256(
+                bytes.fromhex(proof)).hexdigest(),
+        }
+
+    def test_repeat_signup_cannot_take_over_account(self):
+        base = self.start()
+        proof, vault = self.vault(b"m" * 32, b"owner-wrap")
+        signup = {"first_name": "RearmostP", "last_name": "לוי",
+                  "public_key": b64(b"p" * 32), "vault": vault}
+        code, out = self.call(base, "POST", "/users", signup)
+        self.assertEqual(code, 201)
+        self.assertTrue(out["created"])
+        self.assertIn("session_token", out)
+        user_id = out["user"]["id"]
+
+        # Attacker: name + public key are public (GET /users), the
+        # vault is theirs. No session, and the owner's vault and
+        # proof must survive untouched.
+        evil_proof, evil_vault = self.vault(b"e" * 32, b"evil-wrap!")
+        code, out = self.call(base, "POST", "/users",
+                              {**signup, "vault": evil_vault})
+        self.assertEqual(code, 200)
+        self.assertFalse(out["created"])
+        self.assertNotIn("session_token", out)
+
+        code, out = self.call(base, "POST", "/login",
+                              {"user_id": user_id})
+        self.assertEqual(code, 200)
+        self.assertEqual(out["vault"]["password_wrap"]["wrapped"],
+                         vault["password_wrap"]["wrapped"])
+        code, _ = self.call(base, "POST", "/session",
+                            {"user_id": user_id, "proof": evil_proof})
+        self.assertEqual(code, 403)
+        code, out = self.call(base, "POST", "/session",
+                              {"user_id": user_id, "proof": proof})
+        self.assertEqual(code, 200)
+        self.assertIn("session_token", out)
+
+    def test_repeat_signup_completes_missing_vault_without_session(self):
+        base = self.start()
+        signup = {"first_name": "אמא", "last_name": "לוי",
+                  "public_key": b64(b"q" * 32)}
+        code, out = self.call(base, "POST", "/users", signup)
+        self.assertEqual(code, 201)
+        user_id = out["user"]["id"]
+        proof, vault = self.vault(b"m" * 32, b"owner-wrap")
+        code, out = self.call(base, "POST", "/users",
+                              {**signup, "vault": vault})
+        self.assertEqual(code, 200)
+        self.assertFalse(out["created"])
+        self.assertNotIn("session_token", out)
+        code, out = self.call(base, "POST", "/session",
+                              {"user_id": user_id, "proof": proof})
+        self.assertEqual(code, 200)
+
+    def test_oversized_blob_413_and_missing_blob_404(self):
+        import gallery_refactor.server as server_mod
+        base = self.start(identity="local")
+        code, out = self.call(base, "POST", "/users", {
+            "tailscale_id": "ts-hard", "first_name": "RearmostP",
+            "last_name": "לוי", "public_key": b64(b"p" * 32)})
+        self.assertEqual(code, 201)
+        auth = {"X-Tailscale-Id": "ts-hard", "X-Client": "gallery"}
+        code, out = self.call(base, "POST", "/albums",
+                              {"kind": "regular"}, auth)
+        album_id = out["album"]["id"]
+        data = b"ciphertext"
+        digest = hashlib.sha256(data).hexdigest()
+        code, out = self.call(base, "POST",
+                              f"/albums/{album_id}/files", {
+                                  "size_encrypted": len(data),
+                                  "sha256": digest,
+                                  "wrapped_file_key": b64(b"wrap")},
+                              auth)
+        file_id = out["file"]["id"]
+
+        old_limit = server_mod.MAX_BLOB_BYTES
+        server_mod.MAX_BLOB_BYTES = 16
+        try:
+            code, _ = self.call(
+                base, "PUT", f"/files/{file_id}/blob/original",
+                headers=auth, raw=b"x" * 17)
+            self.assertEqual(code, 413)
+        finally:
+            server_mod.MAX_BLOB_BYTES = old_limit
+
+        code, _ = self.call(base, "PUT",
+                            f"/files/{file_id}/blob/original",
+                            headers={**auth, "X-Sha256": digest},
+                            raw=data)
+        self.assertEqual(code, 201)
+        # Physical file disappears behind its row: clean 404.
+        for enc in Path(self.tmp.name, "srv").rglob("*.enc"):
+            enc.unlink()
+        code, out = self.call(
+            base, "GET", f"/files/{file_id}/blob/original",
+            headers=auth)
+        self.assertEqual(code, 404)
+        self.assertIn("error", out)
+
+    def test_request_threads_close_sqlite_connections(self):
+        if not Path("/proc/self/fd").exists():
+            self.skipTest("needs /proc")
+        base = self.start()
+        for _ in range(60):
+            code, _ = self.call(base, "GET", "/users")
+            self.assertEqual(code, 200)
+        import time
+        time.sleep(0.5)
+        open_db = 0
+        for fd in Path("/proc/self/fd").iterdir():
+            try:
+                if str(Path(self.tmp.name, "srv")) in str(fd.resolve()):
+                    open_db += 1
+            except OSError:
+                pass
+        # Main/app connection plus WAL sidecars, not one per request.
+        self.assertLess(open_db, 20)
+
+    def test_session_touch_is_throttled(self):
+        db = GalleryDB(Path(self.tmp.name) / "touch.db")
+        self.addCleanup(db.close)
+        user, _ = db.create_user(first_name="RearmostP", last_name="לוי",
+                                 public_key=b"p" * 32)
+        token, _ = db.create_session(user["id"], "gallery")
+        recent = db.conn.execute(
+            "SELECT last_seen_at FROM sessions").fetchone()[0]
+        self.assertIsNotNone(db.user_for_session(token, "gallery"))
+        after = db.conn.execute(
+            "SELECT last_seen_at FROM sessions").fetchone()[0]
+        self.assertEqual(after, recent)  # no write within 5 minutes
+        db.conn.execute(
+            "UPDATE sessions SET last_seen_at="
+            "strftime('%Y-%m-%dT%H:%M:%fZ','now','-10 minutes')")
+        db.conn.commit()
+        stale = db.conn.execute(
+            "SELECT last_seen_at FROM sessions").fetchone()[0]
+        self.assertLess(stale, recent)
+        self.assertIsNotNone(db.user_for_session(token, "gallery"))
+        touched = db.conn.execute(
+            "SELECT last_seen_at FROM sessions").fetchone()[0]
+        self.assertGreater(touched, stale)
+        self.assertGreaterEqual(touched, recent)
+
+
 if __name__ == "__main__":
     unittest.main()

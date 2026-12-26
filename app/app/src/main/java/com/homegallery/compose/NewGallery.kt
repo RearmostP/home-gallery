@@ -157,9 +157,16 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.security.KeyStore
+import javax.crypto.Cipher
+import javax.crypto.KeyGenerator
+import javax.crypto.SecretKey
+import javax.crypto.spec.GCMParameterSpec
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Locale
@@ -186,19 +193,45 @@ private data class PhotoItem(val file: EncFile, val album: EncAlbum)
 /**
  * מטמון ממוזערות מפוענחות: זיכרון + דיסק לכל הגדלים
  * (thumb200/800/1600), אבל לעולם לא לאלבום הפרטי בדיסק.
- * שם קובץ: <file-id>-<kind>.jpg (הפורמט הישן <id>.jpg נקרא
- * כ-thumb200). תקרה ~500MB, פינוי הישנים ביותר לפי זמן גישה.
+ * בדיסק הממוזערות מוצפנות AES-GCM במפתח Android Keystore של
+ * המכשיר (2026-12-26), לא כתמונות רגילות: חילוץ נתוני האפליקציה
+ * לא נותן תמונות קריאות. שם קובץ: <file-id>-<kind>.enc; קבצי
+ * .jpg ישנים מהפורמט הלא־מוצפן נמחקים בגישה/בנעילה ונטענים
+ * מחדש מהשרת. תקרה ~500MB, פינוי הישנים ביותר לפי זמן גישה.
  */
 private object EncThumbCache {
     private const val MAX_DISK_BYTES = 500L * 1024 * 1024
     private const val MAX_MEMORY_ENTRIES = 240
+    private const val KEYSTORE_ALIAS = "home-gallery-thumb-cache"
 
-    // LRU פשוט בזיכרון: thumb1600 גדול, לא מחזיקים בלי גבול.
+    // תקרה לפי בתים, לא רק מספר תמונות (2026-12-26): thumb1600
+    // בודד יכול להיות כמה MB, ו-240 כאלה מפילים את הזיכרון.
+    // שמינית מה-heap, בין 32MB ל-96MB, כמו סדר הגודל של
+    // ImageLoader הישן שכבר מוגבל לפי בתים.
+    private val maxMemoryBytes: Long =
+        (Runtime.getRuntime().maxMemory() / 8)
+            .coerceIn(32L * 1024 * 1024, 96L * 1024 * 1024)
+
+    // LRU בזיכרון, מוגבל בבתים ובמספר רשומות.
     val memory: MutableMap<String, Bitmap> =
         object : LinkedHashMap<String, Bitmap>(64, 0.75f, true) {
-            override fun removeEldestEntry(
-                eldest: MutableMap.MutableEntry<String, Bitmap>?
-            ): Boolean = size > MAX_MEMORY_ENTRIES
+            private fun totalBytes(): Long =
+                values.sumOf { it.byteCount.toLong() }
+
+            override fun put(key: String, value: Bitmap): Bitmap? {
+                val previous = super.put(key, value)
+                // פינוי עד התקרה; תמונה בודדת גדולה מהתקרה כולה
+                // לא נשארת במטמון.
+                while (isNotEmpty() &&
+                    (totalBytes() > maxMemoryBytes ||
+                        size > MAX_MEMORY_ENTRIES)
+                ) {
+                    val eldest = entries.firstOrNull() ?: break
+                    remove(eldest.key)
+                    if (eldest.key == key) break
+                }
+                return previous
+            }
         }
 
     private var writesSinceEvictCheck = 0
@@ -213,19 +246,60 @@ private object EncThumbCache {
         dir(ctx).listFiles()?.forEach { it.delete() }
     }
 
+    /** מחיקת ממוזערות .jpg ישנות שלא הוצפנו (לפני 2026-12-26). */
+    fun clearLegacyPlaintext(ctx: android.content.Context) {
+        dir(ctx).listFiles()
+            ?.filter { it.name.endsWith(".jpg") }
+            ?.forEach { it.delete() }
+    }
+
+    // מפתח AES ב-Android Keystore; לא יוצא מהמכשיר. בלי המכשיר
+    // קבצי המטמון חסרי ערך, כמו עטיפות הגיבוי האוטומטי.
+    @Synchronized
+    private fun keystoreKey(): SecretKey {
+        val ks = KeyStore.getInstance("AndroidKeyStore")
+            .apply { load(null) }
+        (ks.getEntry(KEYSTORE_ALIAS, null) as? KeyStore.SecretKeyEntry)
+            ?.let { return it.secretKey }
+        val gen = KeyGenerator.getInstance(
+            KeyProperties.KEY_ALGORITHM_AES, "AndroidKeyStore")
+        gen.init(
+            KeyGenParameterSpec.Builder(
+                KEYSTORE_ALIAS,
+                KeyProperties.PURPOSE_ENCRYPT or
+                    KeyProperties.PURPOSE_DECRYPT
+            )
+                .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                .setEncryptionPaddings(
+                    KeyProperties.ENCRYPTION_PADDING_NONE)
+                .setKeySize(256)
+                .build()
+        )
+        return gen.generateKey()
+    }
+
+    /** IV (12 בתים) + ciphertext, כמו שאר העטיפות באפליקציה. */
+    private fun encryptForDisk(plain: ByteArray): ByteArray {
+        val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+        cipher.init(Cipher.ENCRYPT_MODE, keystoreKey())
+        return cipher.iv + cipher.doFinal(plain)
+    }
+
+    private fun decryptFromDisk(stored: ByteArray): ByteArray? =
+        runCatching {
+            val cipher = Cipher.getInstance("AES/GCM/NoPadding")
+            cipher.init(
+                Cipher.DECRYPT_MODE, keystoreKey(),
+                GCMParameterSpec(128, stored.copyOfRange(0, 12)))
+            cipher.doFinal(stored.copyOfRange(12, stored.size))
+        }.getOrNull()
+
     fun size(ctx: android.content.Context): Long =
         dir(ctx).listFiles()?.sumOf { it.length() } ?: 0
 
     private fun diskFile(
         ctx: android.content.Context, fileId: String, kind: String
-    ): File {
-        val named = File(dir(ctx), "$fileId-$kind.jpg")
-        if (!named.exists() && kind == "thumb200") {
-            val legacy = File(dir(ctx), "$fileId.jpg")
-            if (legacy.exists()) return legacy
-        }
-        return named
-    }
+    ): File = File(dir(ctx), "$fileId-$kind.enc")
 
     /** מחיקת כל הגדלים מהדיסק+זיכרון (מעבר לפרטי / מחיקה סופית). */
     fun evict(ctx: android.content.Context, fileId: String) {
@@ -250,12 +324,15 @@ private object EncThumbCache {
             }
         }
         for (kind in listOf("thumb200", "thumb800", "thumb1600")) {
+            // הקובץ המוצפן מועתק כמו שהוא; .jpg ישן לא מועתק.
             val from = diskFile(ctx, oldId, kind)
-            val to = File(dir(ctx), "$newId-$kind.jpg")
+            val to = File(dir(ctx), "$newId-$kind.enc")
             if (from.exists() && !to.exists()) {
                 runCatching { from.copyTo(to) }
             }
+            File(dir(ctx), "$oldId-$kind.jpg").delete()
         }
+        File(dir(ctx), "$oldId.jpg").delete()
     }
 
     private fun evictOldestIfNeeded(ctx: android.content.Context) {
@@ -278,11 +355,27 @@ private object EncThumbCache {
         synchronized(memory) { memory[cacheKey] }?.let { return it }
         if (item.album.kind == "private") return null
         return withContext(Dispatchers.IO) {
+            // .jpg ישן לא נקרא יותר; נמחק ויורד מחדש מוצפן.
+            File(dir(ctx), "${item.file.id}-$kind.jpg").delete()
+            if (kind == "thumb200") {
+                File(dir(ctx), "${item.file.id}.jpg").delete()
+            }
             val f = diskFile(ctx, item.file.id, kind)
             if (!f.exists()) null
-            else BitmapFactory.decodeFile(f.path)?.also {
-                f.setLastModified(System.currentTimeMillis())
-                synchronized(memory) { memory[cacheKey] = it }
+            else {
+                val plain = runCatching { f.readBytes() }
+                    .getOrNull()?.let { decryptFromDisk(it) }
+                if (plain == null) {
+                    // מפתח הוחלף/קובץ פגום: מוחקים ומורידים מחדש.
+                    f.delete()
+                    null
+                } else {
+                    BitmapFactory.decodeByteArray(
+                        plain, 0, plain.size)?.also {
+                        f.setLastModified(System.currentTimeMillis())
+                        synchronized(memory) { memory[cacheKey] = it }
+                    }
+                }
             }
         }
     }
@@ -300,8 +393,8 @@ private object EncThumbCache {
                 ctx, item.file, albumKey, kind)
             if (item.album.kind != "private") {
                 withContext(Dispatchers.IO) {
-                    File(dir(ctx), "${item.file.id}-$kind.jpg")
-                        .writeBytes(plain)
+                    File(dir(ctx), "${item.file.id}-$kind.enc")
+                        .writeBytes(encryptForDisk(plain))
                     // בדיקת תקרה לא בכל כתיבה: סריקת תיקייה גדולה
                     // יקרה, אז כל 50 כתיבות ובסוף prefetch.
                     if (++writesSinceEvictCheck >= 50) {
@@ -1386,6 +1479,9 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
     fun lockGallery() {
         EncryptedSession.lockAll()
         EncThumbCache.memory.clear()
+        // מטמון הדיסק מוצפן ב-Keystore ונשאר; רק .jpg ישנים
+        // שלא הוצפנו נמחקים בנעילה.
+        EncThumbCache.clearLegacyPlaintext(context)
         unlocked = false; privateOpen = false; openAlbumId = null
         trashMode = null; settingsOpen = false
         settingsPage = SettingsPage.Main; manageId = null

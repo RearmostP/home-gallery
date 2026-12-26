@@ -202,8 +202,21 @@ class GalleryDB:
         finally:
             self.conn.execute("PRAGMA foreign_keys = ON")
 
+    def close_thread_connection(self) -> None:
+        """Close this thread's connection, if it opened one.
+
+        ThreadingHTTPServer handles each request on its own thread;
+        without this, every request thread left its SQLite file
+        descriptors open for the life of the process. The
+        per-thread connection + WAL design itself is deliberate
+        (2026-12-24 upload wedge) and stays."""
+        conn = getattr(self._local, "conn", None)
+        if conn is not None:
+            self._local.conn = None
+            conn.close()
+
     def close(self) -> None:
-        self.conn.close()
+        self.close_thread_connection()
 
     # -- users ---------------------------------------------------------
     def create_user(self, *, first_name: str, last_name: str,
@@ -333,6 +346,33 @@ class GalleryDB:
                 " verifier_hash=excluded.verifier_hash",
                 (user_id, vault["verifier_hash"]))
 
+    def set_vault_if_absent(self, user_id: str, vault: dict) -> bool:
+        """Store a vault only when the user has none yet.
+
+        Returns True when stored. An existing vault is never
+        overwritten here: signup (POST /users) is unauthenticated
+        and name + public key are public directory data, so letting
+        a repeat signup replace the wraps/verifier would lock the
+        owner out and hand the caller a session (account takeover,
+        fixed 2026-12-26). Replacing a vault requires the vault
+        proof (POST /vault/complete)."""
+        with self._lock:
+            if self.get_vault(user_id) is not None:
+                return False
+            # A partial vault (some rows, not a complete vault) is
+            # also not overwritten blindly by an unauthenticated
+            # caller; only a user with no vault rows at all is
+            # completed here.
+            for table in ("user_keys", "identity_keys",
+                          "vault_verifiers"):
+                row = self.conn.execute(
+                    f"SELECT 1 FROM {table} WHERE user_id=? LIMIT 1",
+                    (user_id,)).fetchone()
+                if row is not None:
+                    return False
+            self.set_vault(user_id, vault)
+            return True
+
     def get_vault(self, user_id: str) -> dict | None:
         keys = {r["kind"]: dict(r) for r in self.conn.execute(
             "SELECT kind, wrapped_master_key, salt, kdf_params"
@@ -388,6 +428,10 @@ class GalleryDB:
     # which, with a shared family auth key, is the same for
     # everyone -- plays no part in who the server thinks you are.
     SESSION_TTL_DAYS = 30
+    # last_seen_at / sliding expiry are refreshed at most this
+    # often: a thumbnail grid fires many authenticated requests,
+    # and each one used to take a write lock on the database.
+    SESSION_TOUCH_MINUTES = 5
 
     def create_session(self, user_id: str, client: str) -> tuple[str, str]:
         """Issue a session token. Returns (token, expires_at). The
@@ -439,15 +483,24 @@ class GalleryDB:
                 return None
             half = self.SESSION_TTL_DAYS // 2
             with self.conn:
+                # Touch at most once per SESSION_TOUCH_MINUTES
+                # (or when the sliding expiry actually needs to
+                # move); other requests are read-only.
                 self.conn.execute(
                     "UPDATE sessions SET last_seen_at=?,"
                     " expires_at=CASE WHEN expires_at <"
                     "  strftime('%Y-%m-%dT%H:%M:%fZ','now',?)"
                     " THEN strftime('%Y-%m-%dT%H:%M:%fZ','now',?)"
                     " ELSE expires_at END"
-                    " WHERE token_hash=?",
+                    " WHERE token_hash=?"
+                    " AND (last_seen_at <="
+                    "   strftime('%Y-%m-%dT%H:%M:%fZ','now',?)"
+                    "  OR expires_at <"
+                    "   strftime('%Y-%m-%dT%H:%M:%fZ','now',?))",
                     (now, f"+{half} days",
-                     f"+{self.SESSION_TTL_DAYS} days", token_hash))
+                     f"+{self.SESSION_TTL_DAYS} days", token_hash,
+                     f"-{self.SESSION_TOUCH_MINUTES} minutes",
+                     f"+{half} days"))
             return self.get_user(row["user_id"])
 
     def revoke_session(self, token: str) -> None:

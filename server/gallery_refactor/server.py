@@ -75,6 +75,22 @@ _proof_failures: dict[tuple[str, str], list[float]] = {}
 PROOF_FAILURE_LIMIT = 20
 PROOF_FAILURE_WINDOW = 600.0
 
+# Request size limits (2026-12-26): the app caps a photo at 95MB,
+# so a single encrypted blob (original + GCM overhead) fits well
+# under 128MiB. Anything larger is rejected with 413 before the
+# body is read, instead of being loaded whole into memory. JSON
+# control bodies (albums, move/copy item lists, wraps) are far
+# smaller; the base64 JSON blob bridge gets the blob limit plus
+# base64 inflation.
+MAX_BLOB_BYTES = 128 * 1024 * 1024
+MAX_JSON_BYTES = 16 * 1024 * 1024
+MAX_BLOB_JSON_BYTES = MAX_BLOB_BYTES * 4 // 3 + 1024 * 1024
+DOWNLOAD_CHUNK_BYTES = 256 * 1024
+
+
+class RequestTooLarge(Exception):
+    """Content-Length over the limit for this route (-> 413)."""
+
 
 def b64d(value):
     return base64.b64decode(value) if value else None
@@ -131,8 +147,39 @@ def make_handler(app: App):
             self.end_headers()
             self.wfile.write(body)
 
-        def read_json(self):
-            length = int(self.headers.get("Content-Length") or 0)
+        def handle_one_request(self):
+            # One SQLite connection per request thread, closed when
+            # the request ends (2026-12-26): thread-per-request
+            # otherwise leaks file descriptors for the process
+            # lifetime. Keep-alive simply reopens on next request.
+            try:
+                super().handle_one_request()
+            finally:
+                app.db.close_thread_connection()
+
+        def content_length(self, limit):
+            """Declared body length, checked against ``limit``
+            before anything is read. Raises RequestTooLarge (413)
+            or ValueError (400 on a malformed header)."""
+            raw = self.headers.get("Content-Length")
+            if raw is None:
+                return 0
+            try:
+                length = int(raw)
+            except ValueError:
+                raise ValueError("bad Content-Length")
+            if length < 0:
+                raise ValueError("bad Content-Length")
+            if length > limit:
+                # The unread body must not be parsed as the next
+                # request on a keep-alive connection.
+                self.close_connection = True
+                raise RequestTooLarge(
+                    f"request body over {limit} bytes")
+            return length
+
+        def read_json(self, limit=MAX_JSON_BYTES):
+            length = self.content_length(limit)
             return json.loads(self.rfile.read(length) or b"{}")
 
         @property
@@ -370,16 +417,30 @@ def make_handler(app: App):
                         self.send_header("Cache-Control", cache)
                         self.end_headers()
                         return
-                    data = app.blobs.get(blob["relative_path"])
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/octet-stream")
-                    self.send_header("Content-Length", str(len(data)))
-                    self.send_header("ETag", etag)
-                    self.send_header("Cache-Control", cache)
-                    self.end_headers()
-                    self.wfile.write(data)
+                    try:
+                        fh, size = app.blobs.open(blob["relative_path"])
+                    except FileNotFoundError:
+                        # Row exists, file gone: a clean 404, not a
+                        # dropped connection.
+                        return self.send_json(
+                            404, {"error": "blob file missing"})
+                    with fh:
+                        self.send_response(200)
+                        self.send_header(
+                            "Content-Type", "application/octet-stream")
+                        self.send_header("Content-Length", str(size))
+                        self.send_header("ETag", etag)
+                        self.send_header("Cache-Control", cache)
+                        self.end_headers()
+                        while True:
+                            chunk = fh.read(DOWNLOAD_CHUNK_BYTES)
+                            if not chunk:
+                                break
+                            self.wfile.write(chunk)
                     return
                 return self.send_json(404, {"error": "not found"})
+            except RequestTooLarge as exc:
+                return self.send_json(413, {"error": str(exc)})
             except Denied as exc:
                 return self.send_json(403, {"error": str(exc)})
 
@@ -410,9 +471,19 @@ def make_handler(app: App):
                     user, created = app.db.create_user(**fields)
                     if vault is not None:
                         # Opaque wraps made on the phone; the server
-                        # cannot open any of them. An identical retry
-                        # re-stores the same vault, never duplicates.
-                        app.db.set_vault(user["id"], vault)
+                        # cannot open any of them. Only a brand-new
+                        # user (or an existing user with no vault at
+                        # all) gets the vault stored here. This route
+                        # is unauthenticated and name + public key
+                        # are public directory data, so a repeat
+                        # signup must never overwrite an existing
+                        # vault -- that locked the owner out and
+                        # handed the caller a session (takeover,
+                        # fixed 2026-12-26).
+                        if created:
+                            app.db.set_vault(user["id"], vault)
+                        else:
+                            app.db.set_vault_if_absent(user["id"], vault)
                     # Default albums (main, favorites, private) are
                     # created with the user in the same transaction; an
                     # identical retry returns the same ones, completing
@@ -420,10 +491,15 @@ def make_handler(app: App):
                     out = {"user": public(user), "created": created,
                            "default_albums": app.db.list_default_albums(
                                user["id"])}
-                    if vault is not None and self.client in ("gallery", "ai"):
-                        # The phone just made this vault, so it has
-                        # already proven itself; hand it a session so
-                        # first setup does not need a second round trip.
+                    if created and vault is not None and \
+                            self.client in ("gallery", "ai"):
+                        # The phone just made this vault for a new
+                        # account, so it has already proven itself;
+                        # hand it a session so first setup does not
+                        # need a second round trip. A repeat signup
+                        # (created=False) proves nothing and gets no
+                        # session; it signs in via POST /session
+                        # with the vault proof like everyone else.
                         out.update(self.issue_session(user["id"]))
                     return self.send_json(201 if created else 200, out)
                 if path == ["login"]:
@@ -701,6 +777,8 @@ def make_handler(app: App):
                     return self.send_json(
                         201 if created else 200, {"file": public(record)})
                 return self.send_json(404, {"error": "not found"})
+            except RequestTooLarge as exc:
+                return self.send_json(413, {"error": str(exc)})
             except ValidationError as exc:
                 return self.send_json(
                     400, {"error": "validation", "fields": exc.fields})
@@ -753,26 +831,39 @@ def make_handler(app: App):
                     if path[3] not in ("original", "thumb200", "thumb800",
                                        "thumb1600", "meta"):
                         return self.send_json(400, {"error": "unknown blob kind"})
-                    length = int(self.headers.get("Content-Length") or 0)
-                    raw = self.rfile.read(length)
                     expected = self.headers.get("X-Sha256")
                     if "application/json" in (
                             self.headers.get("Content-Type") or ""):
                         # AI app bridge can only send text bodies, so it
                         # uploads the same opaque blob base64-wrapped.
-                        payload = json.loads(raw or b"{}")
+                        # Bounded by the blob limit + base64 inflation;
+                        # the decoded blob is checked again below.
+                        payload = self.read_json(MAX_BLOB_JSON_BYTES)
                         data = b64d(payload.get("data"))
                         if data is None:
                             return self.send_json(
                                 400, {"error": "data required"})
+                        if len(data) > MAX_BLOB_BYTES:
+                            raise RequestTooLarge(
+                                f"blob over {MAX_BLOB_BYTES} bytes")
                         expected = expected or payload.get("sha256")
+                        rel, digest = app.blobs.put(
+                            record["album_id"], path[1], path[3],
+                            data, expected)
+                        size = len(data)
                     else:
-                        data = raw
-                    rel, digest = app.blobs.put(
-                        record["album_id"], path[1], path[3], data, expected)
-                    blob = app.db.add_blob(path[1], path[3], rel, len(data), digest)
+                        # Raw upload: length checked before reading,
+                        # body streamed to disk in chunks.
+                        length = self.content_length(MAX_BLOB_BYTES)
+                        rel, digest = app.blobs.put_stream(
+                            self.rfile, length, expected)
+                        size = length
+                    blob = app.db.add_blob(
+                        path[1], path[3], rel, size, digest)
                     return self.send_json(201, {"blob": public(blob)})
                 return self.send_json(404, {"error": "not found"})
+            except RequestTooLarge as exc:
+                return self.send_json(413, {"error": str(exc)})
             except (Denied, DefaultAlbumError) as exc:
                 return self.send_json(403, {"error": str(exc)})
             except ConflictError as exc:
@@ -828,6 +919,8 @@ def make_handler(app: App):
                     app.db.delete_album(path[1], user["id"])
                     return self.send_json(200, {"ok": True})
                 return self.send_json(404, {"error": "not found"})
+            except RequestTooLarge as exc:
+                return self.send_json(413, {"error": str(exc)})
             except (Denied, DefaultAlbumError) as exc:
                 return self.send_json(403, {"error": str(exc)})
             except ConflictError as exc:
