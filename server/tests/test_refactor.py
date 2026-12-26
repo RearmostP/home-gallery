@@ -1999,6 +1999,84 @@ class Hardening20261226Test(unittest.TestCase):
                 with urllib.request.urlopen(req) as resp:
                     self.assertEqual(resp.read(), data)
 
+    def test_json_blob_structure(self):
+        # The streaming reader must match json.loads on structure:
+        # one JSON object only, no raw control chars in strings,
+        # keys matched after escape decoding, duplicate "data"
+        # rejected instead of taking the first.
+        base = self.start(identity="local")
+        code, out = self.call(base, "POST", "/users", {
+            "tailscale_id": "ts-struct", "first_name": "דוד",
+            "last_name": "לוי", "public_key": b64(b"p" * 32)})
+        self.assertEqual(code, 201)
+        auth = {"X-Tailscale-Id": "ts-struct", "X-Client": "gallery"}
+        code, out = self.call(base, "POST", "/albums",
+                              {"kind": "regular"}, auth)
+        album_id = out["album"]["id"]
+        data = bytes(range(256)) * 4
+        digest = hashlib.sha256(data).hexdigest()
+        code, out = self.call(base, "POST",
+                              f"/albums/{album_id}/files", {
+                                  "size_encrypted": len(data),
+                                  "sha256": digest,
+                                  "wrapped_file_key": b64(b"wrap")},
+                              auth)
+        file_id = out["file"]["id"]
+        encoded = base64.b64encode(data)
+        good = (b'{"data": "' + encoded + b'", "sha256": "' +
+                digest.encode() + b'"}')
+        rejected = {
+            # Not a JSON object at all, though it contains the
+            # fields the old regex searched for.
+            "not json": b"xx " + good,
+            "trailing": good + b" garbage",
+            "array": b"[" + good + b"]",
+            # Raw newline / tab inside the data string: invalid
+            # JSON, even though base64 whitespace would skip them.
+            "raw newline": (b'{"data": "' + encoded[:76] + b"\n" +
+                            encoded[76:] + b'", "sha256": "' +
+                            digest.encode() + b'"}'),
+            "raw tab": (b'{"data": "' + encoded[:76] + b"\t" +
+                        encoded[76:] + b'", "sha256": "' +
+                        digest.encode() + b'"}'),
+            # Duplicate data: reject, do not take the first.
+            "duplicate": (b'{"data": "' + encoded + b'", "data": "' +
+                          encoded + b'", "sha256": "' +
+                          digest.encode() + b'"}'),
+        }
+        for name, body in rejected.items():
+            with self.subTest(case=name):
+                code, out = self.call(
+                    base, "PUT", f"/files/{file_id}/blob/original",
+                    headers={**auth,
+                             "Content-Type": "application/json"},
+                    raw=body)
+                self.assertEqual(code, 422, out)
+        # Nothing was stored by any rejected body.
+        code, _ = self.call(base, "GET",
+                            f"/files/{file_id}/blob/original",
+                            headers=auth)
+        self.assertEqual(code, 404)
+
+        # Escaped key name is still "data"; escaped newline inside
+        # the value still decodes as base64 whitespace.
+        body = (rb'{"da\u0074a": "' +
+                rb"\n".join(encoded[i:i + 76]
+                            for i in range(0, len(encoded), 76)) +
+                b'", "sha256": "' + digest.encode() + b'"}')
+        code, out = self.call(
+            base, "PUT", f"/files/{file_id}/blob/original",
+            headers={**auth, "Content-Type": "application/json"},
+            raw=body)
+        self.assertEqual(code, 201, out)
+        self.assertEqual(out["blob"]["sha256"], digest)
+        req = urllib.request.Request(
+            base + f"/files/{file_id}/blob/original")
+        for k, v in auth.items():
+            req.add_header(k, v)
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.read(), data)
+
     def test_request_threads_close_sqlite_connections(self):
         if not Path("/proc/self/fd").exists():
             self.skipTest("needs /proc")
