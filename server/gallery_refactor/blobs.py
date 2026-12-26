@@ -81,6 +81,49 @@ class BlobStore:
     def get(self, relative_path: str) -> bytes:
         return self.path_for(relative_path).read_bytes()
 
+    def open(self, relative_path: str):
+        """Open a blob for chunked download. Returns (file, size).
+        Raises FileNotFoundError when the row exists but the file
+        is gone, so the handler can answer 404 instead of dropping
+        the connection."""
+        path = self.path_for(relative_path)
+        fh = path.open("rb")  # FileNotFoundError propagates
+        return fh, path.stat().st_size
+
+    def put_stream(self, stream, length: int,
+                   expected_sha256: str | None = None
+                   ) -> tuple[str, str]:
+        """Store exactly ``length`` bytes read from ``stream`` in
+        chunks, hashing as they arrive, so an upload is never held
+        whole in memory. Same CAS/dedup result as put()."""
+        root = self.root.resolve()
+        root.mkdir(parents=True, exist_ok=True)
+        tmp = root / f".upload-{uuid.uuid4().hex}.tmp"
+        digest = hashlib.sha256()
+        remaining = length
+        try:
+            with tmp.open("wb") as out:
+                while remaining > 0:
+                    chunk = stream.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError("request body shorter than"
+                                         " Content-Length")
+                    digest.update(chunk)
+                    out.write(chunk)
+                    remaining -= len(chunk)
+            hex_digest = digest.hexdigest()
+            if expected_sha256 and hex_digest != expected_sha256:
+                raise ValueError("sha256 mismatch")
+            rel = cas_relative_path(hex_digest)
+            path = self.path_for(rel)
+            if path.is_file() and path.stat().st_size == length:
+                return rel, hex_digest  # dedup; tmp removed below
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp.replace(path)
+            return rel, hex_digest
+        finally:
+            tmp.unlink(missing_ok=True)
+
     def delete(self, relative_path: str) -> None:
         """Delete the physical file. Callers must first make sure no
         blobs row references relative_path any more."""
