@@ -56,7 +56,10 @@ from __future__ import annotations
 
 import base64
 import json
+import mmap
+import re
 import ssl
+import tempfile
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -90,6 +93,12 @@ DOWNLOAD_CHUNK_BYTES = 256 * 1024
 
 class RequestTooLarge(Exception):
     """Content-Length over the limit for this route (-> 413)."""
+
+
+class LengthRequired(Exception):
+    """Upload without Content-Length (-> 411). Without a declared
+    length the body cannot be bounded or streamed, and treating it
+    as 0 silently stored an empty blob (2026-12-26)."""
 
 
 def b64d(value):
@@ -157,12 +166,16 @@ def make_handler(app: App):
             finally:
                 app.db.close_thread_connection()
 
-        def content_length(self, limit):
+        def content_length(self, limit, *, required=False):
             """Declared body length, checked against ``limit``
-            before anything is read. Raises RequestTooLarge (413)
-            or ValueError (400 on a malformed header)."""
+            before anything is read. Raises RequestTooLarge (413),
+            LengthRequired (411, uploads only) or ValueError (400
+            on a malformed header)."""
             raw = self.headers.get("Content-Length")
             if raw is None:
+                if required:
+                    raise LengthRequired(
+                        "Content-Length required for upload")
                 return 0
             try:
                 length = int(raw)
@@ -181,6 +194,85 @@ def make_handler(app: App):
         def read_json(self, limit=MAX_JSON_BYTES):
             length = self.content_length(limit)
             return json.loads(self.rfile.read(length) or b"{}")
+
+        def read_json_blob(self, expected_sha256):
+            """Store a base64-in-JSON blob without holding it in RAM.
+
+            The AI-app bridge sends {"data": "<base64>",
+            "sha256": "..."}; at the 128MiB blob cap that JSON is
+            ~171MB, and read_json + b64decode held it several times
+            over. Instead: spool the body to a temp file in chunks,
+            mmap it (page cache, not heap), locate the data string,
+            and base64-decode it in aligned slices into a second
+            temp file that BlobStore.put_stream then hashes/stores
+            in chunks. Peak heap is one slice. Returns
+            (relative_path, digest, size), or None when the JSON
+            carries no data field."""
+            length = self.content_length(MAX_BLOB_JSON_BYTES,
+                                         required=True)
+            with tempfile.TemporaryFile() as spool:
+                remaining = length
+                while remaining > 0:
+                    chunk = self.rfile.read(min(1024 * 1024, remaining))
+                    if not chunk:
+                        raise ValueError(
+                            "request body shorter than Content-Length")
+                    spool.write(chunk)
+                    remaining -= len(chunk)
+                spool.flush()
+                if length == 0:
+                    return None
+                with mmap.mmap(spool.fileno(), 0,
+                               access=mmap.ACCESS_READ) as mm:
+                    match = re.search(
+                        rb'"data"\s*:\s*"([A-Za-z0-9+/=\s]*)"', mm)
+                    if match is None:
+                        return None
+                    sha_match = re.search(
+                        rb'"sha256"\s*:\s*"([0-9a-fA-F]{64})"', mm)
+                    expected = expected_sha256 or (
+                        sha_match.group(1).decode()
+                        if sha_match else None)
+                    start, end = match.span(1)
+                    with tempfile.TemporaryFile() as decoded:
+                        size = 0
+                        pending = bytearray()
+                        pos = start
+                        while pos < end:
+                            step = min(4 * 16384, end - pos)
+                            pending += re.sub(
+                                rb"\s+", b"", mm[pos:pos + step])
+                            pos += step
+                            # Decode only whole 4-char groups; the
+                            # tail (with any padding) stays pending.
+                            whole = len(pending) // 4 * 4
+                            if pos < end and whole == len(pending):
+                                whole -= 4  # padding may still come
+                            if whole > 0:
+                                raw = base64.b64decode(
+                                    bytes(pending[:whole]),
+                                    validate=True)
+                                del pending[:whole]
+                                size += len(raw)
+                                if size > MAX_BLOB_BYTES:
+                                    raise RequestTooLarge(
+                                        f"blob over {MAX_BLOB_BYTES}"
+                                        " bytes")
+                                decoded.write(raw)
+                        if pending:
+                            raw = base64.b64decode(
+                                bytes(pending), validate=True)
+                            size += len(raw)
+                            if size > MAX_BLOB_BYTES:
+                                raise RequestTooLarge(
+                                    f"blob over {MAX_BLOB_BYTES} bytes")
+                            decoded.write(raw)
+                        if size == 0:
+                            return None
+                        decoded.seek(0)
+                        rel, digest = app.blobs.put_stream(
+                            decoded, size, expected)
+                        return rel, digest, size
 
         @property
         def client(self):
@@ -469,21 +561,23 @@ def make_handler(app: App):
                     else:
                         fields["tailscale_id"] = None
                     user, created = app.db.create_user(**fields)
-                    if vault is not None:
+                    vault_stored = False
+                    if vault is not None and created:
                         # Opaque wraps made on the phone; the server
                         # cannot open any of them. Only a brand-new
-                        # user (or an existing user with no vault at
-                        # all) gets the vault stored here. This route
-                        # is unauthenticated and name + public key
-                        # are public directory data, so a repeat
-                        # signup must never overwrite an existing
-                        # vault -- that locked the owner out and
-                        # handed the caller a session (takeover,
-                        # fixed 2026-12-26).
-                        if created:
-                            app.db.set_vault(user["id"], vault)
-                        else:
-                            app.db.set_vault_if_absent(user["id"], vault)
+                        # user gets a first vault stored here, and
+                        # only atomically-if-absent. This route is
+                        # unauthenticated and name + public key are
+                        # public directory data, so a repeat signup
+                        # (created=False) stores NOTHING -- not even
+                        # to complete a missing vault, since whoever
+                        # sent it could then sign in with its proof
+                        # and lock the owner out (takeover, fixed
+                        # 2026-12-26). Production has no pre-vault
+                        # accounts; a new account sends its vault
+                        # in this same first request.
+                        vault_stored = app.db.set_vault_if_absent(
+                            user["id"], vault)
                     # Default albums (main, favorites, private) are
                     # created with the user in the same transaction; an
                     # identical retry returns the same ones, completing
@@ -491,7 +585,7 @@ def make_handler(app: App):
                     out = {"user": public(user), "created": created,
                            "default_albums": app.db.list_default_albums(
                                user["id"])}
-                    if created and vault is not None and \
+                    if created and vault_stored and \
                             self.client in ("gallery", "ai"):
                         # The phone just made this vault for a new
                         # account, so it has already proven itself;
@@ -578,26 +672,33 @@ def make_handler(app: App):
                     return
                 if path == ["vault", "complete"]:
                     # Vault re-wrap from the signed-in phone. Identity
-                    # is the session's gallery account; replacing an
-                    # existing vault additionally requires the vault
-                    # proof. An account with no vault yet cannot get a
-                    # session, so it cannot complete one this way --
-                    # new accounts send the vault at signup instead
-                    # (there are no pre-vault accounts in production).
+                    # is the session's gallery account, and replacing
+                    # the vault requires the vault proof. A FIRST
+                    # vault is never stored here: with no existing
+                    # vault there is no proof to check, and in
+                    # IDENTITY=local mode the caller may only be
+                    # whoever linked an X-Tailscale-Id -- storing
+                    # their vault would hand them the account
+                    # (2026-12-26). New accounts send the vault in
+                    # the signup request itself; production has no
+                    # pre-vault accounts to complete.
                     self.need_gallery()
                     vault = validate_vault(body)
                     if vault is None:
                         raise ValidationError(
                             {"vault": "required object with wraps"})
-                    if app.db.get_vault(user["id"]) is not None:
-                        ok = self.check_proof(user["id"],
-                                              body.get("proof", ""))
-                        if ok is None:
-                            return
-                        if not ok:
-                            return self.send_json(
-                                403, {"error": "vault exists; proof "
-                                               "required to replace it"})
+                    if app.db.get_vault(user["id"]) is None:
+                        return self.send_json(403, {
+                            "error": "no vault yet; a first vault is "
+                                     "set at signup, not here"})
+                    ok = self.check_proof(user["id"],
+                                          body.get("proof", ""))
+                    if ok is None:
+                        return
+                    if not ok:
+                        return self.send_json(
+                            403, {"error": "vault exists; proof "
+                                           "required to replace it"})
                     app.db.set_vault(user["id"], vault)
                     return self.send_json(200, {"ok": True})
                 if len(path) == 3 and path[0] == "files" and path[2] == "restore":
@@ -836,25 +937,21 @@ def make_handler(app: App):
                             self.headers.get("Content-Type") or ""):
                         # AI app bridge can only send text bodies, so it
                         # uploads the same opaque blob base64-wrapped.
-                        # Bounded by the blob limit + base64 inflation;
-                        # the decoded blob is checked again below.
-                        payload = self.read_json(MAX_BLOB_JSON_BYTES)
-                        data = b64d(payload.get("data"))
-                        if data is None:
+                        # Bounded by the blob limit + base64 inflation
+                        # and decoded in slices, never held whole in
+                        # memory (2026-12-26).
+                        stored = self.read_json_blob(expected)
+                        if stored is None:
                             return self.send_json(
                                 400, {"error": "data required"})
-                        if len(data) > MAX_BLOB_BYTES:
-                            raise RequestTooLarge(
-                                f"blob over {MAX_BLOB_BYTES} bytes")
-                        expected = expected or payload.get("sha256")
-                        rel, digest = app.blobs.put(
-                            record["album_id"], path[1], path[3],
-                            data, expected)
-                        size = len(data)
+                        rel, digest, size = stored
                     else:
-                        # Raw upload: length checked before reading,
-                        # body streamed to disk in chunks.
-                        length = self.content_length(MAX_BLOB_BYTES)
+                        # Raw upload: length required and checked
+                        # before reading, body streamed to disk in
+                        # chunks. No Content-Length is 411, not an
+                        # empty blob stored with 201.
+                        length = self.content_length(
+                            MAX_BLOB_BYTES, required=True)
                         rel, digest = app.blobs.put_stream(
                             self.rfile, length, expected)
                         size = length
@@ -864,6 +961,8 @@ def make_handler(app: App):
                 return self.send_json(404, {"error": "not found"})
             except RequestTooLarge as exc:
                 return self.send_json(413, {"error": str(exc)})
+            except LengthRequired as exc:
+                return self.send_json(411, {"error": str(exc)})
             except (Denied, DefaultAlbumError) as exc:
                 return self.send_json(403, {"error": str(exc)})
             except ConflictError as exc:
