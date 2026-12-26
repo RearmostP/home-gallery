@@ -12,8 +12,8 @@ android {
         applicationId = "com.david.homegallery.compose"
         minSdk = 26
         targetSdk = 34
-        versionCode = 41
-        versionName = "1.20.5"
+        versionCode = 42
+        versionName = "1.20.6"
         // ה-AAR של tsnet בנוי ל-arm64-v8a בלבד.
         ndk { abiFilters += "arm64-v8a" }
     }

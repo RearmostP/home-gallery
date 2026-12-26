@@ -248,10 +248,13 @@ class GalleryDB:
                      or existing["tailscale_id"] in (None, tailscale_id)))
             if same:
                 with self.conn:
-                    if tailscale_id and not existing["tailscale_id"]:
-                        self.conn.execute(
-                            "UPDATE users SET tailscale_id=? WHERE id=?",
-                            (tailscale_id, existing["id"]))
+                    # Never link a tailscale_id on a repeat signup
+                    # (2026-12-26): signup is unauthenticated and
+                    # name + public key are public, so linking the
+                    # caller's X-Tailscale-Id here would let anyone
+                    # act as this user in IDENTITY=local mode. The
+                    # link is only set when the user is first created
+                    # (dev/local intake).
                     # Complete missing default albums, never duplicate.
                     self._ensure_default_albums(existing["id"])
                 return self.get_user(existing["id"]), False
@@ -319,59 +322,95 @@ class GalleryDB:
             (first_name, last_name)).fetchall()
         return [dict(r) for r in rows]
 
+    def _insert_vault_rows(self, user_id: str, vault: dict,
+                           *, upsert: bool) -> None:
+        """Insert the four vault rows on the current connection,
+        inside the caller's transaction. With upsert=False these
+        are plain INSERTs: an existing row fails the whole write
+        instead of being overwritten."""
+        conflict_key = (
+            " ON CONFLICT(user_id, kind) DO UPDATE SET"
+            " wrapped_master_key=excluded.wrapped_master_key,"
+            " salt=excluded.salt, kdf_params=excluded.kdf_params"
+            if upsert else "")
+        conflict_user = (
+            " ON CONFLICT(user_id) DO UPDATE SET"
+            if upsert else "")
+        for kind in ("password", "recovery"):
+            wrap = vault[kind + "_wrap"]
+            self.conn.execute(
+                "INSERT INTO user_keys(user_id, kind, wrapped_master_key,"
+                " salt, kdf_params) VALUES (?,?,?,?,?)"
+                + conflict_key,
+                (user_id, kind, wrap["wrapped"], wrap.get("salt"),
+                 wrap.get("kdf_params")))
+        self.conn.execute(
+            "INSERT INTO identity_keys(user_id, wrapped_private_key)"
+            " VALUES (?,?)"
+            + (conflict_user
+               + " wrapped_private_key=excluded.wrapped_private_key"
+               if upsert else ""),
+            (user_id, vault["identity_wrapped"]))
+        self.conn.execute(
+            "INSERT INTO vault_verifiers(user_id, verifier_hash)"
+            " VALUES (?,?)"
+            + (conflict_user
+               + " verifier_hash=excluded.verifier_hash"
+               if upsert else ""),
+            (user_id, vault["verifier_hash"]))
+
     def set_vault(self, user_id: str, vault: dict) -> None:
-        """Store the phone-made vault wraps. All values are opaque:
+        """Replace the phone-made vault wraps. All values are opaque:
         masterKey wrapped by password and by the paper recovery key,
         the private key wrapped by masterKey, and a proof verifier.
-        The server can open none of them."""
-        with self.conn:
-            for kind in ("password", "recovery"):
-                wrap = vault[kind + "_wrap"]
-                self.conn.execute(
-                    "INSERT INTO user_keys(user_id, kind, wrapped_master_key,"
-                    " salt, kdf_params) VALUES (?,?,?,?,?)"
-                    " ON CONFLICT(user_id, kind) DO UPDATE SET"
-                    " wrapped_master_key=excluded.wrapped_master_key,"
-                    " salt=excluded.salt, kdf_params=excluded.kdf_params",
-                    (user_id, kind, wrap["wrapped"], wrap.get("salt"),
-                     wrap.get("kdf_params")))
-            self.conn.execute(
-                "INSERT INTO identity_keys(user_id, wrapped_private_key)"
-                " VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET"
-                " wrapped_private_key=excluded.wrapped_private_key",
-                (user_id, vault["identity_wrapped"]))
-            self.conn.execute(
-                "INSERT INTO vault_verifiers(user_id, verifier_hash)"
-                " VALUES (?,?) ON CONFLICT(user_id) DO UPDATE SET"
-                " verifier_hash=excluded.verifier_hash",
-                (user_id, vault["verifier_hash"]))
+        The server can open none of them.
+
+        Callers must already have proven ownership (vault proof);
+        this overwrites. Serialized with set_vault_if_absent under
+        the same lock so a first-vault write and a replacement can
+        never interleave."""
+        with self._lock, self.conn:
+            self._insert_vault_rows(user_id, vault, upsert=True)
 
     def set_vault_if_absent(self, user_id: str, vault: dict) -> bool:
-        """Store a vault only when the user has none yet.
+        """Store a FIRST vault only when the user has no vault rows.
 
-        Returns True when stored. An existing vault is never
-        overwritten here: signup (POST /users) is unauthenticated
-        and name + public key are public directory data, so letting
-        a repeat signup replace the wraps/verifier would lock the
-        owner out and hand the caller a session (account takeover,
-        fixed 2026-12-26). Replacing a vault requires the vault
-        proof (POST /vault/complete)."""
+        Returns True when stored. The check and the write are one
+        BEGIN IMMEDIATE transaction under the vault lock, with plain
+        INSERTs (no upsert): a concurrent first-vault write either
+        waits and then sees the rows, or fails on the primary key
+        and rolls back -- it can never overwrite a vault that
+        landed between check and write (race fixed 2026-12-26).
+
+        Only for a brand-new account at signup. A repeat signup
+        (created=False) must not call this at all: it is
+        unauthenticated and name + public key are public, so
+        completing a missing vault there would hand the account to
+        whoever sent it (see POST /users)."""
         with self._lock:
-            if self.get_vault(user_id) is not None:
+            conn = self.conn
+            began = False
+            try:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                    began = True
+                for table in ("user_keys", "identity_keys",
+                              "vault_verifiers"):
+                    row = conn.execute(
+                        f"SELECT 1 FROM {table} WHERE user_id=?"
+                        " LIMIT 1", (user_id,)).fetchone()
+                    if row is not None:
+                        if began:
+                            conn.rollback()
+                        return False
+                self._insert_vault_rows(user_id, vault, upsert=False)
+                if began:
+                    conn.commit()
+                return True
+            except sqlite3.IntegrityError:
+                if began:
+                    conn.rollback()
                 return False
-            # A partial vault (some rows, not a complete vault) is
-            # also not overwritten blindly by an unauthenticated
-            # caller; only a user with no vault rows at all is
-            # completed here.
-            for table in ("user_keys", "identity_keys",
-                          "vault_verifiers"):
-                row = self.conn.execute(
-                    f"SELECT 1 FROM {table} WHERE user_id=? LIMIT 1",
-                    (user_id,)).fetchone()
-                if row is not None:
-                    return False
-            self.set_vault(user_id, vault)
-            return True
 
     def get_vault(self, user_id: str) -> dict | None:
         keys = {r["kind"]: dict(r) for r in self.conn.execute(

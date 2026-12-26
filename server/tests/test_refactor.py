@@ -593,8 +593,12 @@ class DefaultAlbumsTest(unittest.TestCase):
             code, out = call("POST", "/login", {"user_id": login_id})
             self.assertEqual(out["vault"]["password_wrap"]["wrapped"],
                              new_wrap["wrapped"])
-            # Account without a vault: login says so; the signed-in
-            # phone can complete the vault, then replacement needs proof.
+            # Account without a vault: login says so, and a first
+            # vault is NOT stored via /vault/complete -- with no
+            # existing vault there is no proof to check, and in
+            # local mode the caller may only hold a linked
+            # X-Tailscale-Id (2026-12-26). First vaults arrive in
+            # the signup request itself.
             code, out = call("POST", "/users", {
                 "tailscale_id": "ts-novault", "first_name": "אמא",
                 "last_name": "לוי",
@@ -606,14 +610,12 @@ class DefaultAlbumsTest(unittest.TestCase):
             self.assertEqual(out["error"], "no_vault")
             auth = {"X-Tailscale-Id": "ts-novault", "X-Client": "gallery"}
             code, _ = call("POST", "/vault/complete", {"vault": vault}, auth)
-            self.assertEqual(code, 200)
-            code, _ = call("POST", "/vault/complete", {"vault": vault}, auth)
             self.assertEqual(code, 403)
             code, _ = call("POST", "/vault/complete",
                            {"vault": vault, "proof": proof}, auth)
-            self.assertEqual(code, 200)
+            self.assertEqual(code, 403)
             code, out = call("POST", "/login", {"user_id": novault_id})
-            self.assertEqual(code, 200)
+            self.assertEqual(code, 409)
         finally:
             httpd.shutdown()
 
@@ -1712,21 +1714,134 @@ class Hardening20261226Test(unittest.TestCase):
         self.assertEqual(code, 200)
         self.assertIn("session_token", out)
 
-    def test_repeat_signup_completes_missing_vault_without_session(self):
+    def test_repeat_signup_never_stores_missing_vault(self):
+        # Existing account, no vault yet: a repeat signup carrying
+        # the caller's vault must store nothing and issue no
+        # session -- otherwise the caller signs in with that
+        # vault's proof and the owner is locked out (2026-12-26).
         base = self.start()
         signup = {"first_name": "אמא", "last_name": "לוי",
                   "public_key": b64(b"q" * 32)}
         code, out = self.call(base, "POST", "/users", signup)
         self.assertEqual(code, 201)
         user_id = out["user"]["id"]
-        proof, vault = self.vault(b"m" * 32, b"owner-wrap")
+        proof, vault = self.vault(b"e" * 32, b"evil-wrap!")
         code, out = self.call(base, "POST", "/users",
                               {**signup, "vault": vault})
         self.assertEqual(code, 200)
         self.assertFalse(out["created"])
         self.assertNotIn("session_token", out)
-        code, out = self.call(base, "POST", "/session",
-                              {"user_id": user_id, "proof": proof})
+        code, _ = self.call(base, "POST", "/session",
+                            {"user_id": user_id, "proof": proof})
+        self.assertEqual(code, 403)
+        code, out = self.call(base, "POST", "/login",
+                              {"user_id": user_id})
+        self.assertEqual(code, 409)
+        self.assertEqual(out["error"], "no_vault")
+
+    def test_first_vault_write_is_atomic_under_race(self):
+        # Two concurrent first-vault writes (separate connections,
+        # as two request threads would have): exactly one wins,
+        # the stored vault is the winner's, never a mix and never
+        # overwritten by the loser.
+        path = Path(self.tmp.name) / "race.db"
+        db = GalleryDB(path)
+        user, _ = db.create_user(first_name="דוד", last_name="לוי",
+                                 public_key=b"p" * 32)
+        db.close()
+        _, vault_a = self.vault(b"a" * 32, b"wrap-aaaa")
+        _, vault_b = self.vault(b"b" * 32, b"wrap-bbbb")
+        # validate_vault normally decodes base64; db layer takes
+        # raw bytes, so decode the wraps the same way.
+        def raw(v):
+            return {
+                "password_wrap": {
+                    "wrapped": base64.b64decode(
+                        v["password_wrap"]["wrapped"]),
+                    "salt": base64.b64decode(v["password_wrap"]["salt"]),
+                    "kdf_params": None},
+                "recovery_wrap": {
+                    "wrapped": base64.b64decode(
+                        v["recovery_wrap"]["wrapped"]),
+                    "salt": base64.b64decode(v["recovery_wrap"]["salt"]),
+                    "kdf_params": None},
+                "identity_wrapped": base64.b64decode(
+                    v["identity_wrapped"]),
+                "verifier_hash": v["verifier_hash"],
+            }
+        vaults = [raw(vault_a), raw(vault_b)]
+        results = [None, None]
+        barrier = threading.Barrier(2)
+
+        def write(i):
+            own = GalleryDB(path)
+            try:
+                barrier.wait(timeout=10)
+                results[i] = own.set_vault_if_absent(
+                    user["id"], vaults[i])
+            finally:
+                own.close()
+
+        threads = [threading.Thread(target=write, args=(i,))
+                   for i in range(2)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=30)
+        self.assertEqual(sorted(results), [False, True])
+        winner = vaults[results.index(True)]
+        db = GalleryDB(path)
+        self.addCleanup(db.close)
+        stored = db.get_vault(user["id"])
+        self.assertEqual(stored["password_wrap"]["wrapped"],
+                         winner["password_wrap"]["wrapped"])
+        self.assertEqual(stored["identity_wrapped"],
+                         winner["identity_wrapped"])
+        # And a later first-vault attempt still cannot overwrite.
+        loser = vaults[results.index(False)]
+        self.assertFalse(db.set_vault_if_absent(user["id"], loser))
+        self.assertEqual(
+            db.get_vault(user["id"])["password_wrap"]["wrapped"],
+            winner["password_wrap"]["wrapped"])
+
+    def test_repeat_signup_does_not_link_tailscale_id(self):
+        # IDENTITY=local (dev): an existing user with no
+        # tailscale_id must not get the repeat caller's
+        # X-Tailscale-Id linked -- that header is the identity
+        # there, so linking it is acting as the victim.
+        base = self.start(identity="local")
+        signup = {"first_name": "אמא", "last_name": "לוי",
+                  "public_key": b64(b"q" * 32)}
+        code, out = self.call(base, "POST", "/users", signup)
+        self.assertEqual(code, 201)
+        self.assertIsNone(out["user"]["tailscale_id"])
+        code, out = self.call(
+            base, "POST", "/users", signup,
+            headers={"X-Tailscale-Id": "ts-attacker"})
+        self.assertEqual(code, 200)
+        self.assertFalse(out["created"])
+        self.assertIsNone(out["user"]["tailscale_id"])
+        code, _ = self.call(
+            base, "GET", "/albums",
+            headers={"X-Tailscale-Id": "ts-attacker",
+                     "X-Client": "gallery"})
+        self.assertEqual(code, 403)
+
+    def test_vault_complete_replacement_still_needs_proof(self):
+        base = self.start()
+        proof, vault = self.vault(b"m" * 32, b"owner-wrap")
+        code, out = self.call(base, "POST", "/users", {
+            "first_name": "דוד", "last_name": "לוי",
+            "public_key": b64(b"p" * 32), "vault": vault})
+        self.assertEqual(code, 201)
+        auth = {"Authorization": "Bearer " + out["session_token"],
+                "X-Client": "gallery"}
+        _, new_vault = self.vault(b"n" * 32, b"new-wrap!!")
+        code, _ = self.call(base, "POST", "/vault/complete",
+                            {"vault": new_vault}, auth)
+        self.assertEqual(code, 403)
+        code, _ = self.call(base, "POST", "/vault/complete",
+                            {"vault": new_vault, "proof": proof}, auth)
         self.assertEqual(code, 200)
 
     def test_oversized_blob_413_and_missing_blob_404(self):
@@ -1773,6 +1888,58 @@ class Hardening20261226Test(unittest.TestCase):
             headers=auth)
         self.assertEqual(code, 404)
         self.assertIn("error", out)
+
+    def test_upload_without_content_length_and_json_blob(self):
+        import http.client
+        base = self.start(identity="local")
+        code, out = self.call(base, "POST", "/users", {
+            "tailscale_id": "ts-up", "first_name": "דוד",
+            "last_name": "לוי", "public_key": b64(b"p" * 32)})
+        self.assertEqual(code, 201)
+        auth = {"X-Tailscale-Id": "ts-up", "X-Client": "gallery"}
+        code, out = self.call(base, "POST", "/albums",
+                              {"kind": "regular"}, auth)
+        album_id = out["album"]["id"]
+        data = b"ciphertext-json-blob" * 5000  # spans decode slices
+        digest = hashlib.sha256(data).hexdigest()
+        code, out = self.call(base, "POST",
+                              f"/albums/{album_id}/files", {
+                                  "size_encrypted": len(data),
+                                  "sha256": digest,
+                                  "wrapped_file_key": b64(b"wrap")},
+                              auth)
+        file_id = out["file"]["id"]
+
+        # Raw upload with no Content-Length: 411, no empty blob.
+        host = base.split("://", 1)[1]
+        conn = http.client.HTTPConnection(host, timeout=10)
+        conn.putrequest("PUT", f"/files/{file_id}/blob/original",
+                        skip_accept_encoding=True)
+        for k, v in auth.items():
+            conn.putheader(k, v)
+        conn.endheaders()
+        resp = conn.getresponse()
+        resp.read()
+        conn.close()
+        self.assertEqual(resp.status, 411)
+        code, _ = self.call(base, "GET",
+                            f"/files/{file_id}/blob/original",
+                            headers=auth)
+        self.assertEqual(code, 404)
+
+        # Base64 JSON bridge still round-trips byte-for-byte.
+        code, out = self.call(
+            base, "PUT", f"/files/{file_id}/blob/original",
+            {"data": b64(data), "sha256": digest},
+            {**auth, "Content-Type": "application/json"})
+        self.assertEqual(code, 201)
+        self.assertEqual(out["blob"]["size"], len(data))
+        req = urllib.request.Request(
+            base + f"/files/{file_id}/blob/original")
+        for k, v in auth.items():
+            req.add_header(k, v)
+        with urllib.request.urlopen(req) as resp:
+            self.assertEqual(resp.read(), data)
 
     def test_request_threads_close_sqlite_connections(self):
         if not Path("/proc/self/fd").exists():

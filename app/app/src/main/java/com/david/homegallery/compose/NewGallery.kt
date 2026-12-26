@@ -392,14 +392,37 @@ private object EncThumbCache {
             val plain = EncryptedApi.downloadDecrypted(
                 ctx, item.file, albumKey, kind)
             if (item.album.kind != "private") {
-                withContext(Dispatchers.IO) {
-                    File(dir(ctx), "${item.file.id}-$kind.enc")
-                        .writeBytes(encryptForDisk(plain))
-                    // בדיקת תקרה לא בכל כתיבה: סריקת תיקייה גדולה
-                    // יקרה, אז כל 50 כתיבות ובסוף prefetch.
-                    if (++writesSinceEvictCheck >= 50) {
-                        writesSinceEvictCheck = 0
-                        evictOldestIfNeeded(ctx)
+                // כתיבת המטמון מופרדת מההצגה: כשל הצפנה/דיסק
+                // לא מסתיר ממוזערת שהורדה ופוענחה בהצלחה.
+                runCatching {
+                    withContext(Dispatchers.IO) {
+                        // כתיבה אטומית: קובץ זמני ואז החלפת שם,
+                        // כדי שקריאה במקביל לא תראה .enc חלקי,
+                        // תיכשל בפענוח ותמחק אותו.
+                        val target = diskFile(ctx, item.file.id, kind)
+                        val tmp = File(
+                            dir(ctx),
+                            "${item.file.id}-$kind.enc.tmp-" +
+                                System.nanoTime())
+                        try {
+                            tmp.writeBytes(encryptForDisk(plain))
+                            if (!tmp.renameTo(target)) {
+                                // rename מעל קובץ קיים עלול להיכשל
+                                // בחלק מהמערכות; אז מחליפים ידנית.
+                                target.delete()
+                                if (!tmp.renameTo(target)) {
+                                    tmp.copyTo(target, overwrite = true)
+                                }
+                            }
+                        } finally {
+                            tmp.delete()
+                        }
+                        // בדיקת תקרה לא בכל כתיבה: סריקת תיקייה
+                        // גדולה יקרה, אז כל 50 כתיבות ובסוף prefetch.
+                        if (++writesSinceEvictCheck >= 50) {
+                            writesSinceEvictCheck = 0
+                            evictOldestIfNeeded(ctx)
+                        }
                     }
                 }
             }
@@ -1029,6 +1052,13 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
     var confirmEmptyTrash by remember { mutableStateOf(false) }
 
     fun showToast(msg: String) { toast = msg }
+    // ממוזערות .jpg ישנות שלא הוצפנו נמחקות כבר בהפעלה, לא רק
+    // בגישה/בנעילה: עד אז הן תמונות קריאות על הדיסק.
+    LaunchedEffect(Unit) {
+        withContext(Dispatchers.IO) {
+            runCatching { EncThumbCache.clearLegacyPlaintext(context) }
+        }
+    }
     LaunchedEffect(toast) {
         if (toast != null) { delay(2400); toast = null }
     }
