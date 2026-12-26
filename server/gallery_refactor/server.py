@@ -124,7 +124,10 @@ _JSON_ESCAPES = {
 _B64_TRANSLATE = bytes.maketrans(b"-_", b"+/")
 _B64_WHITESPACE = b" \t\r\n\x0b\x0c"
 _B64_INVALID = re.compile(rb"[^A-Za-z0-9+/=]")
-_JSON_SPECIAL = re.compile(rb'["\\]')
+# Raw control characters (incl. a literal newline) are invalid inside
+# a JSON string -- json.loads rejects them -- so the data scanner
+# stops on them too; only the escaped spelling (\n) is whitespace.
+_JSON_SPECIAL = re.compile(rb'["\\\x00-\x1f]')
 _HEX4 = re.compile(rb"[0-9a-fA-F]{4}\Z")
 
 
@@ -157,6 +160,8 @@ def _json_data_b64_chunks(mm, start: int):
                 yield cleaned
         if mm[idx] == ord('"'):
             return
+        if mm[idx] < 0x20:
+            raise ValueError("raw control character in data string")
         # Backslash escape.
         if idx + 1 >= len(mm):
             raise ValueError("unterminated data string")
@@ -188,6 +193,225 @@ def _json_data_b64_chunks(mm, start: int):
         cleaned = _clean_b64_chunk(raw)
         if cleaned:
             yield cleaned
+
+
+# Structural JSON validation for the blob bridge (2026-12-26): the
+# body must be one JSON object, exactly like json.loads required,
+# but scanned in place on the mmap so a ~171MB body is never copied
+# to heap. Only the top-level "data" string span and "sha256" value
+# are collected; every other value is validated and skipped. Keys
+# are compared after escape decoding ("da\u0074a" is "data"), a
+# duplicate "data" key is rejected instead of silently taking the
+# first, and raw control characters inside any string are invalid.
+_JSON_WS = b" \t\r\n"
+_JSON_NUMBER = re.compile(
+    rb"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?")
+_JSON_MAX_DEPTH = 200
+_NON_ASCII = re.compile(rb"[^\x00-\x7f]")
+
+
+def _json_skip_ws(mm, pos: int) -> int:
+    end = len(mm)
+    while pos < end and mm[pos] in _JSON_WS:
+        pos += 1
+    return pos
+
+
+def _json_scan_string(mm, pos: int, collect_max: int = 0):
+    """Scan the JSON string whose opening quote is at ``pos``.
+
+    Returns (end, text): ``end`` just past the closing quote, and
+    the escape-decoded text when it fits ``collect_max`` characters
+    (else None; collect_max=0 collects nothing). Validates escapes,
+    raw control characters and UTF-8 like json.loads, in slices.
+    """
+    start = pos + 1
+    pos = start
+    parts: list[str] | None = [] if collect_max else None
+    collected = 0
+    while True:
+        special = _JSON_SPECIAL.search(mm, pos)
+        if special is None:
+            raise ValueError("unterminated string in JSON body")
+        idx = special.start()
+        # Plain run: validate UTF-8 (and collect) in slices. A
+        # pure-ASCII run (the base64 data string) needs neither.
+        run = pos
+        if parts is None and not _NON_ASCII.search(mm, run, idx):
+            run = idx
+        while run < idx:
+            step = min(65536, idx - run)
+            # Do not split a multi-byte sequence at a slice edge:
+            # back off over continuation bytes when more follows.
+            while step > 1 and run + step < idx and \
+                    mm[run + step] & 0xC0 == 0x80:
+                step -= 1
+            try:
+                text = mm[run:run + step].decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError("invalid UTF-8 in JSON body")
+            if parts is not None:
+                collected += len(text)
+                if collected > collect_max:
+                    parts = None
+                else:
+                    parts.append(text)
+            run += step
+        byte = mm[idx]
+        if byte == ord('"'):
+            return idx + 1, ("".join(parts)
+                             if parts is not None else None)
+        if byte < 0x20:
+            raise ValueError("raw control character in JSON string")
+        # Backslash escape.
+        if idx + 1 >= len(mm):
+            raise ValueError("unterminated string in JSON body")
+        esc = mm[idx + 1]
+        if esc in _JSON_ESCAPES:
+            char = _JSON_ESCAPES[esc].decode()
+            pos = idx + 2
+        elif esc == ord("u"):
+            hex_digits = mm[idx + 2:idx + 6]
+            if not _HEX4.match(hex_digits):
+                raise ValueError("invalid \\u escape in JSON body")
+            code = int(hex_digits, 16)
+            pos = idx + 6
+            if 0xD800 <= code <= 0xDBFF and \
+                    mm[pos:pos + 2] == b"\\u":
+                low_hex = mm[pos + 2:pos + 6]
+                if _HEX4.match(low_hex):
+                    low = int(low_hex, 16)
+                    if 0xDC00 <= low <= 0xDFFF:
+                        code = (0x10000 + ((code - 0xD800) << 10)
+                                + (low - 0xDC00))
+                        pos += 6
+            char = chr(code)
+        else:
+            raise ValueError("invalid escape in JSON body")
+        if parts is not None:
+            collected += 1
+            if collected > collect_max:
+                parts = None
+            else:
+                parts.append(char)
+
+
+def _json_scan_value(mm, pos: int, depth: int) -> int:
+    """Validate one JSON value at ``pos``; return just past it."""
+    if depth > _JSON_MAX_DEPTH:
+        raise ValueError("JSON body nested too deeply")
+    pos = _json_skip_ws(mm, pos)
+    if pos >= len(mm):
+        raise ValueError("unexpected end of JSON body")
+    byte = mm[pos]
+    if byte == ord('"'):
+        end, _ = _json_scan_string(mm, pos)
+        return end
+    if byte == ord("{"):
+        pos = _json_skip_ws(mm, pos + 1)
+        if pos < len(mm) and mm[pos] == ord("}"):
+            return pos + 1
+        while True:
+            pos = _json_skip_ws(mm, pos)
+            if pos >= len(mm) or mm[pos] != ord('"'):
+                raise ValueError("object key must be a string")
+            pos, _ = _json_scan_string(mm, pos)
+            pos = _json_skip_ws(mm, pos)
+            if pos >= len(mm) or mm[pos] != ord(":"):
+                raise ValueError("expected ':' in JSON object")
+            pos = _json_scan_value(mm, pos + 1, depth + 1)
+            pos = _json_skip_ws(mm, pos)
+            if pos < len(mm) and mm[pos] == ord(","):
+                pos += 1
+                continue
+            if pos < len(mm) and mm[pos] == ord("}"):
+                return pos + 1
+            raise ValueError("expected ',' or '}' in JSON object")
+    if byte == ord("["):
+        pos = _json_skip_ws(mm, pos + 1)
+        if pos < len(mm) and mm[pos] == ord("]"):
+            return pos + 1
+        while True:
+            pos = _json_scan_value(mm, pos, depth + 1)
+            pos = _json_skip_ws(mm, pos)
+            if pos < len(mm) and mm[pos] == ord(","):
+                pos += 1
+                continue
+            if pos < len(mm) and mm[pos] == ord("]"):
+                return pos + 1
+            raise ValueError("expected ',' or ']' in JSON array")
+    for literal in (b"true", b"false", b"null"):
+        if mm[pos:pos + len(literal)] == literal:
+            return pos + len(literal)
+    match = _JSON_NUMBER.match(mm, pos)
+    if match is not None:
+        return match.end()
+    raise ValueError("invalid JSON value in body")
+
+
+def _json_blob_fields(mm):
+    """Validate the spooled body as one JSON object on the mmap.
+
+    Returns (data_start, sha256): ``data_start`` is the offset just
+    past the opening quote of the top-level "data" string (None
+    when absent or not a string), ``sha256`` its top-level string
+    value when it is 64 hex chars (else None). Raises ValueError
+    on any structural invalidity or a duplicate "data" key.
+    """
+    pos = 0
+    if mm[:3] == b"\xef\xbb\xbf":  # UTF-8 BOM, as json.loads allows
+        pos = 3
+    pos = _json_skip_ws(mm, pos)
+    if pos >= len(mm) or mm[pos] != ord("{"):
+        raise ValueError("JSON body must be an object")
+    pos = _json_skip_ws(mm, pos + 1)
+    data_start = None
+    data_seen = False
+    sha256 = None
+    if pos < len(mm) and mm[pos] == ord("}"):
+        pos += 1
+    else:
+        while True:
+            pos = _json_skip_ws(mm, pos)
+            if pos >= len(mm) or mm[pos] != ord('"'):
+                raise ValueError("object key must be a string")
+            pos, key = _json_scan_string(mm, pos, collect_max=64)
+            pos = _json_skip_ws(mm, pos)
+            if pos >= len(mm) or mm[pos] != ord(":"):
+                raise ValueError("expected ':' in JSON object")
+            pos = _json_skip_ws(mm, pos + 1)
+            if key == "data":
+                if data_seen:
+                    raise ValueError("duplicate data field")
+                data_seen = True
+                if pos < len(mm) and mm[pos] == ord('"'):
+                    data_start = pos + 1
+                    pos, _ = _json_scan_string(mm, pos)
+                else:
+                    pos = _json_scan_value(mm, pos, 1)
+            elif key == "sha256":
+                if pos < len(mm) and mm[pos] == ord('"'):
+                    pos, value = _json_scan_string(
+                        mm, pos, collect_max=128)
+                    sha256 = value if value is not None and \
+                        re.fullmatch(r"[0-9a-fA-F]{64}",
+                                     value) else None
+                else:
+                    sha256 = None
+                    pos = _json_scan_value(mm, pos, 1)
+            else:
+                pos = _json_scan_value(mm, pos, 1)
+            pos = _json_skip_ws(mm, pos)
+            if pos < len(mm) and mm[pos] == ord(","):
+                pos += 1
+                continue
+            if pos < len(mm) and mm[pos] == ord("}"):
+                pos += 1
+                break
+            raise ValueError("expected ',' or '}' in JSON object")
+    if _json_skip_ws(mm, pos) != len(mm):
+        raise ValueError("trailing data after JSON object")
+    return data_start, sha256
 
 
 def public(row: dict) -> dict:
@@ -286,8 +510,11 @@ def make_handler(app: App):
             mmap it (page cache, not heap), locate the data string,
             and base64-decode it in aligned slices into a second
             temp file that BlobStore.put_stream then hashes/stores
-            in chunks. JSON escapes inside data (slash, newline,
-            unicode escapes)
+            in chunks. The body must be one structurally valid JSON
+            object, validated by scanning the mmap (duplicate
+            "data" rejected, keys matched after escape decoding,
+            raw control characters in strings invalid). JSON
+            escapes inside data (slash, newline, unicode escapes)
             are decoded while scanning, and URL-safe base64 (-/_)
             is accepted and mapped to the standard alphabet; the
             sha256 check verifies the decoded bytes either way.
@@ -310,14 +537,14 @@ def make_handler(app: App):
                     return None
                 with mmap.mmap(spool.fileno(), 0,
                                access=mmap.ACCESS_READ) as mm:
-                    match = re.search(rb'"data"\s*:\s*"', mm)
-                    if match is None:
+                    # The body must be one structurally valid JSON
+                    # object (scanned on the mmap, never copied);
+                    # keys match after escape decoding and a
+                    # duplicate "data" is rejected.
+                    data_start, body_sha256 = _json_blob_fields(mm)
+                    if data_start is None:
                         return None
-                    sha_match = re.search(
-                        rb'"sha256"\s*:\s*"([0-9a-fA-F]{64})"', mm)
-                    expected = expected_sha256 or (
-                        sha_match.group(1).decode()
-                        if sha_match else None)
+                    expected = expected_sha256 or body_sha256
                     with tempfile.TemporaryFile() as decoded:
                         size = 0
                         pending = bytearray()
@@ -326,7 +553,7 @@ def make_handler(app: App):
                         # mapping URL-safe -/_ as chunks arrive;
                         # the string itself is never copied whole.
                         for chunk in _json_data_b64_chunks(
-                                mm, match.end()):
+                                mm, data_start):
                             pending += chunk
                             if len(pending) < 65536:
                                 continue
