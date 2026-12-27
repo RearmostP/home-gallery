@@ -121,6 +121,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.blur
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset as UiOffset
 import androidx.compose.ui.graphics.Brush
@@ -2464,44 +2465,135 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
 
     Box(Modifier.fillMaxSize().background(NB)) {
         if (!unlocked) {
+            // מסך נעילה (1.21.2): רקע שחור נקי בלי כרטיס, ויזואל מרכזי
+            // עם הילה כחולה, כותרת גדולה, ושדה/כפתור pill מלאי רוחב.
             Column(Modifier.fillMaxSize()
                 .windowInsetsPadding(WindowInsets.statusBars)
                 .imePadding()
-                .padding(24.dp)
+                .padding(horizontal = 32.dp)
                 .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(14.dp)) {
-                Spacer(Modifier.height(48.dp))
-                Icon(Icons.Outlined.Lock, null, tint = NAccent,
-                    modifier = Modifier.size(42.dp))
-                Text("הגלריה נעולה", color = NTxt, fontSize = 26.sp,
-                    fontWeight = FontWeight.Bold)
-                Text("שלום ${info?.displayName ?: ""}. הסיסמה פותחת " +
-                    "את כל האלבומים והתמונות.",
-                    color = NDim, fontSize = 15.sp)
-                NField(password, {
-                    password = it; unlockError = null
-                }, "סיסמה", password = true)
-                if (unlockError != null) {
-                    Text(unlockError!!, color = NDanger, fontSize = 14.sp,
-                        fontWeight = FontWeight.SemiBold)
-                }
-                CossPrimaryButton("פתח את הגלריה",
-                    enabled = password.isNotEmpty()) {
-                    scope.launch {
-                        val master = withContext(Dispatchers.Default) {
-                            Account.masterKeyWithPassword(context, password)
-                        }
-                        if (master == null) {
-                            unlockError = "הסיסמה לא נכונה"
-                        } else {
-                            unlockError = null
-                            unlockWith(master, password)
-                        }
+                horizontalAlignment = Alignment.CenterHorizontally) {
+                Spacer(Modifier.height(56.dp))
+                // הילה רכה מאחורי הטבעת (blur על gradient רדיאלי).
+                Box(contentAlignment = Alignment.Center) {
+                    Box(
+                        Modifier
+                            .size(230.dp)
+                            .blur(46.dp)
+                            .background(
+                                Brush.radialGradient(
+                                    listOf(
+                                        NAccent.copy(alpha = 0.5f),
+                                        NAccent.copy(alpha = 0.16f),
+                                        Color.Transparent
+                                    )
+                                ),
+                                CircleShape
+                            )
+                    )
+                    // טבעת: עיגול עם gradient כסוף-כהה וגבול זוהר.
+                    Box(
+                        Modifier
+                            .size(150.dp)
+                            .clip(CircleShape)
+                            .background(Brush.linearGradient(
+                                listOf(Color(0xFF2B2B31), Color(0xFF131316))
+                            ))
+                            .border(
+                                1.5.dp,
+                                Brush.linearGradient(
+                                    listOf(
+                                        Color(0x77FFFFFF),
+                                        NAccent.copy(alpha = 0.6f),
+                                        Color(0x22FFFFFF)
+                                    )
+                                ),
+                                CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(Icons.Outlined.Lock, null,
+                            tint = Color(0xFFE9E9EE),
+                            modifier = Modifier.size(56.dp))
                     }
                 }
+                Spacer(Modifier.height(36.dp))
+                Text("הגלריה נעולה", color = NTxt, fontSize = 30.sp,
+                    fontWeight = FontWeight.Bold, textAlign = TextAlign.Center)
+                Spacer(Modifier.height(8.dp))
+                Text("שלום ${info?.displayName ?: ""}. הסיסמה פותחת " +
+                    "את כל האלבומים והתמונות.",
+                    color = NDim, fontSize = 15.sp,
+                    textAlign = TextAlign.Center)
+                Spacer(Modifier.height(32.dp))
+                // שדה סיסמה pill מלא־רוחב.
+                OutlinedTextField(
+                    value = password,
+                    onValueChange = { password = it; unlockError = null },
+                    label = { Text("סיסמה", color = NDim) },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(
+                        keyboardType = KeyboardType.NumberPassword),
+                    visualTransformation = PasswordVisualTransformation(),
+                    shape = RoundedCornerShape(percent = 50),
+                    colors = OutlinedTextFieldDefaults.colors(
+                        focusedBorderColor = NAccent,
+                        unfocusedBorderColor = Coss.BorderStrong,
+                        focusedContainerColor = Coss.Muted,
+                        unfocusedContainerColor = Coss.Muted,
+                        focusedTextColor = NTxt, unfocusedTextColor = NTxt,
+                        cursorColor = NAccent),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                if (unlockError != null) {
+                    Spacer(Modifier.height(8.dp))
+                    Text(unlockError!!, color = NDanger, fontSize = 14.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        textAlign = TextAlign.Center)
+                }
+                Spacer(Modifier.height(20.dp))
+                // כפתור pill מלא־רוחב בצבע המבטא.
+                val unlockInteraction = remember { MutableInteractionSource() }
+                val unlockPressed by unlockInteraction.collectIsPressedAsState()
+                Box(
+                    Modifier
+                        .fillMaxWidth()
+                        .height(54.dp)
+                        .clip(RoundedCornerShape(percent = 50))
+                        .background(
+                            if (password.isEmpty()) Coss.Muted
+                            else if (unlockPressed) Color(0xFF2F78E6)
+                            else NAccent
+                        )
+                        .clickable(
+                            enabled = password.isNotEmpty(),
+                            interactionSource = unlockInteraction,
+                            indication = null
+                        ) {
+                            scope.launch {
+                                val master = withContext(Dispatchers.Default) {
+                                    Account.masterKeyWithPassword(context, password)
+                                }
+                                if (master == null) {
+                                    unlockError = "הסיסמה לא נכונה"
+                                } else {
+                                    unlockError = null
+                                    unlockWith(master, password)
+                                }
+                            }
+                        },
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text("פתח את הגלריה", fontSize = 16.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = if (password.isNotEmpty()) Color.White
+                        else Coss.Dim)
+                }
+                Spacer(Modifier.height(12.dp))
                 TextButton(onClick = { recoveryOpen = true }) {
                     Text("שכחת סיסמה?", color = NAccent)
                 }
+                Spacer(Modifier.height(24.dp))
             }
         } else {
             val openAlbum = albums.firstOrNull { it.id == openAlbumId }
