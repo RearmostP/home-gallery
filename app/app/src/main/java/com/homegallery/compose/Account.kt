@@ -32,8 +32,8 @@ import javax.crypto.spec.SecretKeySpec
  * masterKey עטוף בסיסמה ובמפתח השחזור, המפתח הפרטי עטוף
  * ב-masterKey, albumKey עטוף ב-masterKey ובשיתוף במפתח הציבורי
  * של החבר, fileKey עטוף ב-albumKey, ותמונה/ממוזערות/מטא מוצפנים
- * בטלפון. בכניסה בוחרים משתמש מהרשימה לפי שם, והסיסמה המקומית
- * פותחת את הכספת.
+ * בטלפון. בכניסה מקלידים את השם המלא, האפליקציה מזהה משתמש
+ * בשרת לפי שם, והסיסמה המקומית פותחת את הכספת.
  *
  * המפתח נוצר ונשמר (מוצפן בסיסמה) לפני השליחה, כך שניסיון חוזר
  * אחרי כשל רשת משתמש באותו מפתח ואותם פרטים — השרת מחזיר את אותו
@@ -71,7 +71,7 @@ object Account {
         val server: String
     )
 
-    /** משתמש ברשימת הבחירה לכניסה: שם וטביעת מפתח בלבד. */
+    /** משתמש בשרת לשליפה פנימית בכניסה לפי שם: שם וטביעת מפתח בלבד. */
     data class DirectoryUser(
         val userId: String,
         val firstName: String,
@@ -418,7 +418,7 @@ object Account {
         }
     }
 
-    /** רשימת המשתמשים בשרת לבחירה בכניסה, לפי שם. */
+    /** רשימת המשתמשים בשרת, לשליפה פנימית בזיהוי לפי שם מוקלד. */
     suspend fun directory(serverAddr: String): List<DirectoryUser> {
         val server = normalizeServer(serverAddr)
             ?: throw IllegalArgumentException("כתובת שרת לא תקינה. בדוק את הכתובת ונסה שוב.")
@@ -776,7 +776,8 @@ object Account {
     }
 
     /**
-     * כניסה לחשבון קיים במכשיר חדש. בוחרים משתמש מהרשימה לפי שם,
+     * כניסה לחשבון קיים במכשיר חדש. המשתמש מזוהה לפי שם מוקלד
+     * (השליפה וההתאמה נעשות מול ה-directory ב-Onboarding),
      * השרת מחזיר עטיפות; הסיסמה או מפתח השחזור פותחים את ה-masterKey
      * כאן בטלפון ולא נשלחים. בשחזור חובה סיסמה חדשה, והעטיפה
      * בשרת מוחלפת עם הוכחת כספת (HMAC, בלי לשלוח masterKey).
@@ -791,7 +792,7 @@ object Account {
     ): Result {
         val ident = userId.trim()
         if (ident.isEmpty()) {
-            return Result.FieldErrors(mapOf("user_id" to "בחר משתמש מהרשימה"))
+            return Result.FieldErrors(mapOf("user_id" to "צריך לזהות משתמש"))
         }
         val server = normalizeServer(serverAddr)
             ?: return Result.FieldErrors(mapOf("server" to "כתובת שרת לא תקינה"))
@@ -813,7 +814,7 @@ object Account {
         val json = runCatching { JSONObject(text) }.getOrNull()
         when (status) {
             404 -> return Result.Failure(
-                "לא נמצא החשבון הזה בשרת הזה. רענן את רשימת המשתמשים."
+                "לא נמצא משתמש בשם הזה בשרת."
             )
             409 -> return Result.Failure(
                 "החשבון הזה עדיין לא הוגדר עם סיסמה ומפתח שחזור. " +

@@ -1005,7 +1005,7 @@ internal fun appVersionName(context: android.content.Context): String =
 
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
-fun NewGalleryApp(onSignOut: () -> Unit) {
+fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val haptic = LocalHapticFeedback.current
@@ -1013,7 +1013,7 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
         context.getSharedPreferences("gallery", android.content.Context.MODE_PRIVATE)
     }
     val info = remember { Account.info(context) }
-    var unlocked by remember { mutableStateOf(false) }
+    var unlocked by remember { mutableStateOf(initialMasterKey != null) }
     var password by remember { mutableStateOf("") }
     // שגיאת סיסמה במסך הנעילה: מוצגת מתחת לשדה, לא בטוסט
     // בתחתית שהמקלדת מסתירה.
@@ -1579,6 +1579,14 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
             }
         }
         loadAll()
+    }
+
+    // כניסה מיד אחרי יצירת חשבון/התחברות: כבר הקלידו סיסמה,
+    // נכנסים פתוח בלי לבקש אותה שוב. המפתח בזיכרון בלבד.
+    LaunchedEffect(Unit) {
+        if (initialMasterKey != null && EncryptedSession.masterKey == null) {
+            unlockWith(initialMasterKey, null)
+        }
     }
 
     fun lockGallery() {

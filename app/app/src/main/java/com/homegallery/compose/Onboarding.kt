@@ -66,7 +66,9 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 // אותה פלטה כמו MainActivity: שחור, כרטיסים מעוגלים, כחול בולט.
 private val OBg = Color.Black
@@ -81,6 +83,10 @@ private val OBorder = Color(0xFF2E2E34)
 /**
  * שער הכניסה: בלי משתמש רשום ובלי דילוג קודם מוצג מסך יצירת
  * משתמש; אחרת הגלריה. מההגדרות אפשר לפתוח את המסך שוב.
+ *
+ * אחרי יצירה/התחברות מוצלחת (1.21.1) הגלריה נפתחת פתוחה: ה-masterKey
+ * עובר מה-onboarding לזיכרון בלבד (בלי שמירה לדיסק) והגלריה לא
+ * מבקשת סיסמה נוספת. פתיחה רגילה של האפליקציה עדיין נעולה.
  */
 @Composable
 fun AppRoot() {
@@ -91,15 +97,26 @@ fun AppRoot() {
     var onboardingOpen by remember {
         mutableStateOf(Account.info(context) == null)
     }
+    // masterKey זמני בזיכרון בלבד מה-onboarding להגלריה הפתוחה.
+    var startMaster by remember { mutableStateOf<ByteArray?>(null) }
     if (onboardingOpen) {
         OnboardingScreen(
-            onDone = { onboardingOpen = false },
-            onSkip = { onboardingOpen = false }
+            onDone = { master ->
+                startMaster = master
+                onboardingOpen = false
+            },
+            onSkip = {
+                startMaster = null
+                onboardingOpen = false
+            }
         )
     } else {
         // שלב ראשון: ממשק האבטיפוס על השרת החדש הוא הראשי.
         // הגלריה הישנה נשארת בקוד למעבר תמונות בהמשך.
-        NewGalleryApp(onSignOut = { onboardingOpen = true })
+        NewGalleryApp(
+            onSignOut = { onboardingOpen = true },
+            initialMasterKey = startMaster
+        )
     }
 }
 
@@ -110,7 +127,8 @@ fun AppRoot() {
  *
  * סדר לפי RearmostP: שם פרטי ומשפחה, סיסמה שנשארת בטלפון, כתובת שרת.
  * אין מייל ואין טלפון — גלריה פרטית, כולם מכירים את כולם.
- * בכניסה בוחרים משתמש מהרשימה לפי שם.
+ * בכניסה (1.21.1) מקלידים את השם המלא; האפליקציה מזהה משתמש
+ * בשרת לפי שם בלי לחשוף את רשימת המשתמשים.
  *
  * חיבור ראשוני (1.18.0): כתובת שרת + מפתח auth באותו מסך, ביצירת
  * חשבון ובהתחברות לקיים. המפתח מחבר רק את האפליקציה לרשת דרך
@@ -119,7 +137,10 @@ fun AppRoot() {
  * צור/התחבר — החיבור קורה לפני הפנייה לשרת. המפתח לא נשמר.
  */
 @Composable
-private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
+private fun OnboardingScreen(
+    onDone: (ByteArray?) -> Unit,
+    onSkip: () -> Unit
+) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val pending = remember { Account.pending(context) }
@@ -137,13 +158,10 @@ private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
     var createdInfo by remember { mutableStateOf<Account.Info?>(null) }
     var recoveryKeyShown by remember { mutableStateOf<String?>(null) }
     var hasPending by remember { mutableStateOf(pending != null) }
-    // כניסה לחשבון קיים: בחירת משתמש מהרשימה + סיסמה מקומית,
-    // או מפתח שחזור + סיסמה חדשה.
+    // כניסה לחשבון קיים: שם מלא מוקלד + סיסמה מקומית, או מפתח
+    // שחזור + סיסמה חדשה. הזיהוי לפי שם נעשה בשליחה, לא ברשימה.
     var loginMode by remember { mutableStateOf(false) }
-    var directory by remember { mutableStateOf<List<Account.DirectoryUser>>(emptyList()) }
-    var directoryLoading by remember { mutableStateOf(false) }
-    var directoryError by remember { mutableStateOf<String?>(null) }
-    var selectedUserId by remember { mutableStateOf("") }
+    var loginName by remember { mutableStateOf("") }
     var wasLogin by remember { mutableStateOf(false) }
     var authKey by remember { mutableStateOf("") }
     var showAuthKey by remember { mutableStateOf(false) }
@@ -152,35 +170,19 @@ private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
     var tsnetStatus by remember {
         mutableStateOf<dev.tsnetandroid.TsnetStatus?>(null)
     }
-    var directoryTick by remember { mutableStateOf(0) }
+    // masterKey אחרי הצלחה, בזיכרון בלבד, למסירה לגלריה הפתוחה.
+    var unlockedMaster by remember { mutableStateOf<ByteArray?>(null) }
     var useRecovery by remember { mutableStateOf(false) }
     var recoveryText by remember { mutableStateOf("") }
     var newPassword by remember { mutableStateOf("") }
     var showNewPassword by remember { mutableStateOf(false) }
 
-    // סטטוס חיבור חי, כדי להראות מחובר/תג ולטעון משתמשים אחרי חיבור.
+    // סטטוס חיבור חי, כדי להראות מחובר/תג.
     LaunchedEffect(Unit) {
         while (true) {
             tsnetStatus = GalleryTsnet.status(force = true)
             kotlinx.coroutines.delay(1000)
         }
-    }
-    val tsnetConnected = tsnetStatus?.isConnected == true
-
-    LaunchedEffect(loginMode, serverText, tsnetConnected, directoryTick) {
-        if (!loginMode) return@LaunchedEffect
-        directoryLoading = true
-        directoryError = null
-        try {
-            directory = Account.directory(serverText)
-            if (selectedUserId.isBlank() && directory.size == 1) {
-                selectedUserId = directory[0].userId
-            }
-        } catch (e: Exception) {
-            directory = emptyList()
-            directoryError = e.message ?: Account.connectionFailureMessage(serverText)
-        }
-        directoryLoading = false
     }
 
     /**
@@ -199,7 +201,6 @@ private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
             tsnetStatus = st
             if (st.isConnected) {
                 authKey = "" // המפתח לא נשמר; נמחק רק אחרי הצלחה
-                directoryTick++
                 null
             } else {
                 // המפתח נשאר בשדה לניסיון חוזר בלי הדבקה מחדש.
@@ -219,9 +220,18 @@ private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
         }
     }
 
+    /** נרמול שם להשוואה: trim, ריצוף רווחים, בלי רגישות לאותיות. */
+    fun normalizeName(raw: String): String =
+        raw.trim().replace(Regex("\\s+"), " ").lowercase()
+
     fun submit() {
         if (busy) return
         if (loginMode) {
+            val name = normalizeName(loginName)
+            if (name.isBlank()) {
+                errors = mapOf("name" to "צריך שם מלא")
+                return
+            }
             busy = true
             failure = null
             errors = emptyMap()
@@ -232,9 +242,32 @@ private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
                     failure = connError
                     return@launch
                 }
+                // שליפה פנימית של ה-directory וזיהוי לפי שם מלא;
+                // המשתמשים האחרים בשרת לא נחשפים למשתמש.
+                val matches = try {
+                    Account.directory(serverText).filter {
+                        normalizeName(it.displayName) == name
+                    }
+                } catch (e: Exception) {
+                    busy = false
+                    failure = e.message
+                        ?: Account.connectionFailureMessage(serverText)
+                    return@launch
+                }
+                if (matches.isEmpty()) {
+                    busy = false
+                    failure = "לא נמצא משתמש בשם הזה בשרת"
+                    return@launch
+                }
+                if (matches.size > 1) {
+                    busy = false
+                    failure = "יש יותר ממשתמש אחד בשם הזה בשרת. " +
+                        "פנה לבעל השרת."
+                    return@launch
+                }
                 val result = Account.login(
                     ctx = context,
-                    userId = selectedUserId,
+                    userId = matches[0].userId,
                     password = password,
                     recoveryKeyText = if (useRecovery) recoveryText else null,
                     newPassword = if (useRecovery) newPassword else null,
@@ -245,6 +278,11 @@ private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
                     is Account.Result.Success -> {
                         wasLogin = true
                         createdInfo = result.info
+                        // masterKey לזיכרון בלבד: הגלריה תיפתח פתוחה.
+                        val pass = if (useRecovery) newPassword else password
+                        unlockedMaster = withContext(Dispatchers.Default) {
+                            Account.masterKeyWithPassword(context, pass)
+                        }
                     }
                     is Account.Result.FieldErrors -> errors = result.fields
                     is Account.Result.Failure -> failure = result.message
@@ -282,6 +320,10 @@ private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
                 is Account.Result.Success -> {
                     createdInfo = result.info
                     recoveryKeyShown = result.recoveryKey
+                    // masterKey לזיכרון בלבד: הגלריה תיפתח פתוחה.
+                    unlockedMaster = withContext(Dispatchers.Default) {
+                        Account.masterKeyWithPassword(context, password)
+                    }
                 }
                 is Account.Result.FieldErrors -> errors = result.fields
                 is Account.Result.Failure -> failure = result.message
@@ -400,7 +442,9 @@ private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
                     }
                 }
                 Spacer(Modifier.height(28.dp))
-                PrimaryButton(text = "כניסה לגלריה", busy = false) { onDone() }
+                PrimaryButton(text = "כניסה לגלריה", busy = false) {
+                    onDone(unlockedMaster)
+                }
                 Spacer(Modifier.height(40.dp))
                 return@Column
             }
@@ -412,7 +456,7 @@ private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
             Spacer(Modifier.height(8.dp))
             Text(
                 if (loginMode)
-                    "יש לך כבר חשבון בשרת? הסיסמה פותחת את הגלריה כאן בטלפון."
+                    "יש לך כבר חשבון בשרת? הקלד את השם המלא והסיסמה."
                 else
                     "התמונות שלך, בשרת שלך. הסיסמה נשארת בטלפון בלבד.",
                 fontSize = 15.sp, color = ODim
@@ -450,84 +494,13 @@ private fun OnboardingScreen(onDone: () -> Unit, onSkip: () -> Unit) {
                 verticalArrangement = Arrangement.spacedBy(14.dp)
             ) {
                 if (loginMode) {
-                    Text(
-                        "בחר את המשתמש שלך",
-                        fontSize = 14.5.sp, color = ODim
+                    OnboardingField(
+                        value = loginName,
+                        onValueChange = { loginName = it },
+                        label = "שם מלא (פרטי ומשפחה)",
+                        icon = Icons.Outlined.Person,
+                        error = errors["name"]
                     )
-                    if (directoryLoading) {
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(10.dp)
-                        ) {
-                            CircularProgressIndicator(
-                                color = OAccent, strokeWidth = 2.5.dp,
-                                modifier = Modifier.size(20.dp)
-                            )
-                            Text("טוען משתמשים מהשרת…",
-                                fontSize = 14.sp, color = ODim)
-                        }
-                    } else if (directory.isEmpty()) {
-                        Text(
-                            when {
-                                tsnetConnected -> directoryError
-                                    ?: "אין עדיין משתמשים בשרת הזה. צור משתמש חדש."
-                                authKey.isNotBlank() ->
-                                    "לחץ חבר לשרת כדי לראות את המשתמשים."
-                                else ->
-                                    "הדבק מפתח חיבור למטה וחבר לשרת " +
-                                        "כדי לראות את המשתמשים."
-                            },
-                            fontSize = 14.sp,
-                            color = if (tsnetConnected) ODanger else ODim
-                        )
-                    } else {
-                        directory.forEach { user ->
-                            val selected = selectedUserId == user.userId
-                            Row(
-                                Modifier
-                                    .fillMaxWidth()
-                                    .clip(RoundedCornerShape(18.dp))
-                                    .background(
-                                        if (selected) OAccent.copy(alpha = 0.18f)
-                                        else OField
-                                    )
-                                    .border(
-                                        1.dp,
-                                        if (selected) OAccent else OBorder,
-                                        RoundedCornerShape(18.dp)
-                                    )
-                                    .clickable { selectedUserId = user.userId }
-                                    .padding(horizontal = 16.dp, vertical = 13.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
-                            ) {
-                                Icon(
-                                    Icons.Outlined.Person,
-                                    contentDescription = null,
-                                    tint = if (selected) OAccent else ODim,
-                                    modifier = Modifier.size(22.dp)
-                                )
-                                Column(Modifier.weight(1f)) {
-                                    Text(user.displayName,
-                                        fontSize = 15.5.sp, color = OTxt)
-                                    Text("טביעת מפתח: ${user.fingerprint}",
-                                        fontSize = 12.5.sp, color = ODim)
-                                }
-                                if (selected) {
-                                    Icon(
-                                        Icons.Filled.Check,
-                                        contentDescription = null,
-                                        tint = OAccent,
-                                        modifier = Modifier.size(22.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                    if (errors["user_id"] != null) {
-                        Text(errors["user_id"]!!,
-                            fontSize = 12.5.sp, color = ODanger)
-                    }
                     if (!useRecovery) {
                         OnboardingField(
                             value = password,
