@@ -440,6 +440,9 @@ class App:
 
 def make_handler(app: App):
     class Handler(BaseHTTPRequestHandler):
+        # HTTP/1.0 on purpose: one request per connection, so an
+        # unread body on an error path can never poison the next
+        # request. Content-Length is still sent on every reply.
         def log_message(self, fmt, *args):
             # Access log for diagnosis: method/path/status only,
             # never bodies, headers or credentials.
@@ -458,6 +461,7 @@ def make_handler(app: App):
             self.send_response(code)
             self.send_header("Content-Type", "application/json")
             self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
 
@@ -615,9 +619,16 @@ def make_handler(app: App):
         def proof_rate_limited(self, user_id):
             now = time.time()
             key = (user_id, self.client_address[0])
+            if len(_proof_failures) > 1024:
+                for k in [k for k, v in _proof_failures.items()
+                          if not v or now - v[-1] >= PROOF_FAILURE_WINDOW]:
+                    del _proof_failures[k]
             recent = [t for t in _proof_failures.get(key, [])
                       if now - t < PROOF_FAILURE_WINDOW]
-            _proof_failures[key] = recent
+            if recent:
+                _proof_failures[key] = recent
+            else:
+                _proof_failures.pop(key, None)
             return len(recent) >= PROOF_FAILURE_LIMIT
 
         def note_proof_failure(self, user_id):
@@ -785,16 +796,6 @@ def make_handler(app: App):
                     require(app.db, self.client, user["id"], path[1], "view")
                     files = app.db.list_files(path[1])
                     return self.send_json(200, {"files": [public(f) for f in files]})
-                if len(path) == 3 and path[0] == "albums" and path[2] == "meta":
-                    if self.client != "gallery":
-                        raise Denied("only the gallery client manages albums")
-                    body = self.read_json()
-                    meta = b64d(body.get("encrypted_meta"))
-                    if not meta:
-                        return self.send_json(
-                            400, {"error": "encrypted_meta required"})
-                    album = app.db.update_album_meta(path[1], user["id"], meta)
-                    return self.send_json(200, {"album": public(album)})
                 if len(path) == 4 and path[0] == "files" and path[2] == "blob":
                     record = app.db.get_file(path[1])
                     if record is None:
@@ -819,6 +820,7 @@ def make_handler(app: App):
                     inm = (self.headers.get("If-None-Match") or "").strip()
                     if inm in (etag, blob["sha256"], f'W/{etag}'):
                         self.send_response(304)
+                        self.send_header("Content-Length", "0")
                         self.send_header("ETag", etag)
                         self.send_header("Cache-Control", cache)
                         self.end_headers()
