@@ -594,6 +594,30 @@ def make_handler(app: App):
                             decoded, size, expected)
                         return rel, digest, size
 
+        def _store_blob_row(self, path, expected):
+            """Store one blob and land its DB row. Caller holds
+            app.blobs.lock across both, so the orphan sweep cannot
+            delete a dedup-hit orphan in between."""
+            if "application/json" in (
+                    self.headers.get("Content-Type") or ""):
+                # AI app bridge can only send text bodies, so it
+                # uploads the same opaque blob base64-wrapped.
+                stored = self.read_json_blob(expected)
+                if stored is None:
+                    raise ValueError("data required")
+                rel, digest, size = stored
+            else:
+                # Raw upload: length required and checked before
+                # reading, body streamed to disk in chunks. No
+                # Content-Length is 411, not an empty blob stored
+                # with 201.
+                length = self.content_length(
+                    MAX_BLOB_BYTES, required=True)
+                rel, digest = app.blobs.put_stream(
+                    self.rfile, length, expected)
+                size = length
+            return app.db.add_blob(path[1], path[3], rel, size, digest)
+
         @property
         def client(self):
             return self.headers.get("X-Client", "gallery")
@@ -1251,32 +1275,17 @@ def make_handler(app: App):
                                        "thumb1600", "meta"):
                         return self.send_json(400, {"error": "unknown blob kind"})
                     expected = self.headers.get("X-Sha256")
-                    if "application/json" in (
-                            self.headers.get("Content-Type") or ""):
-                        # AI app bridge can only send text bodies, so it
-                        # uploads the same opaque blob base64-wrapped.
-                        # Bounded by the blob limit + base64 inflation
-                        # and decoded in slices, never held whole in
-                        # memory (2026-12-26).
-                        stored = self.read_json_blob(expected)
-                        if stored is None:
-                            return self.send_json(
-                                400, {"error": "data required"})
-                        rel, digest, size = stored
-                    else:
-                        # Raw upload: length required and checked
-                        # before reading, body streamed to disk in
-                        # chunks. No Content-Length is 411, not an
-                        # empty blob stored with 201.
-                        length = self.content_length(
-                            MAX_BLOB_BYTES, required=True)
-                        rel, digest = app.blobs.put_stream(
-                            self.rfile, length, expected)
-                        size = length
-                    blob = app.db.add_blob(
-                        path[1], path[3], rel, size, digest)
+                    # Hold the store lock across storing the blob
+                    # and landing its DB row: the orphan sweep
+                    # takes the same lock before deleting, so a
+                    # dedup hit on an old orphan cannot be swept
+                    # between put_stream and add_blob.
+                    with app.blobs.lock:
+                        blob = self._store_blob_row(
+                            path, expected)
                     return self.send_json(201, {"blob": public(blob)})
                 return self.send_json(404, {"error": "not found"})
+
             except RequestTooLarge as exc:
                 return self.send_json(413, {"error": str(exc)})
             except LengthRequired as exc:

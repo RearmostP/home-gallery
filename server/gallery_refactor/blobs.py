@@ -21,6 +21,7 @@ import os
 import re
 import shutil
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -49,6 +50,13 @@ class BlobStore:
     def __init__(self, root: str | Path):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        # One lock for the whole store-and-reference dance: an
+        # upload holds it across put/put_stream + add_blob, and
+        # the orphan sweep holds it across its final re-check +
+        # delete. Without it, re-uploading content that already
+        # sits on disk as an old orphan could lose the file to
+        # the sweep between dedup and the DB row landing.
+        self.lock = threading.RLock()
 
     def path_for(self, relative_path: str) -> Path:
         path = (self.root / relative_path).resolve()
@@ -69,15 +77,19 @@ class BlobStore:
             raise ValueError("sha256 mismatch")
         rel = cas_relative_path(digest)
         path = self.path_for(rel)
-        if path.is_file() and path.stat().st_size == len(data):
-            return rel, digest
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
-        try:
-            tmp.write_bytes(data)
-            tmp.replace(path)
-        finally:
-            tmp.unlink(missing_ok=True)
+        with self.lock:
+            if path.is_file() and path.stat().st_size == len(data):
+                # Dedup hit on a possibly-old orphan: refresh
+                # mtime so the sweep's grace window restarts.
+                os.utime(path, None)
+                return rel, digest
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + f".{uuid.uuid4().hex}.tmp")
+            try:
+                tmp.write_bytes(data)
+                tmp.replace(path)
+            finally:
+                tmp.unlink(missing_ok=True)
         return rel, digest
 
     def get(self, relative_path: str) -> bytes:
@@ -118,10 +130,14 @@ class BlobStore:
                 raise ValueError("sha256 mismatch")
             rel = cas_relative_path(hex_digest)
             path = self.path_for(rel)
-            if path.is_file() and path.stat().st_size == length:
-                return rel, hex_digest  # dedup; tmp removed below
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp.replace(path)
+            with self.lock:
+                if path.is_file() and path.stat().st_size == length:
+                    # Dedup hit on a possibly-old orphan: refresh
+                    # mtime so the sweep's grace window restarts.
+                    os.utime(path, None)
+                    return rel, hex_digest  # tmp removed below
+                path.parent.mkdir(parents=True, exist_ok=True)
+                tmp.replace(path)
             return rel, hex_digest
         finally:
             tmp.unlink(missing_ok=True)
@@ -190,16 +206,28 @@ def sweep_orphans(db, store: "BlobStore", *,
             if dry_run:
                 stats["would_delete"] += 1
                 continue
-            # Re-check right before deleting: a dedup upload may
-            # have re-referenced this old file after the snapshot.
-            if db.count_blob_path(rel):
-                stats["kept_referenced"] += 1
-                continue
-            try:
-                store.delete(rel)
-                stats["deleted"] += 1
-            except OSError:
-                stats["errors"] += 1
+            # Final re-check + delete under the store lock: an
+            # upload holds the same lock across dedup + add_blob,
+            # so either its row is visible here, or its dedup
+            # touch lands after we release and the file is gone
+            # only if nobody re-referenced it. Age is re-checked
+            # too: the touch may have landed while we waited.
+            with store.lock:
+                if db.count_blob_path(rel):
+                    stats["kept_referenced"] += 1
+                    continue
+                try:
+                    if time.time() - path.stat().st_mtime < grace_seconds:
+                        stats["kept_grace"] += 1
+                        continue
+                except OSError:
+                    stats["errors"] += 1
+                    continue
+                try:
+                    store.delete(rel)
+                    stats["deleted"] += 1
+                except OSError:
+                    stats["errors"] += 1
     return stats
 
 

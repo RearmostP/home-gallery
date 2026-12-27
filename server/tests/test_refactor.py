@@ -955,11 +955,13 @@ class SpeedStageTest(unittest.TestCase):
         stat_before = before[0].stat()
         fid2, _ = self.upload(self.album_b, cipher)
         # Same content: one physical blob, not rewritten, CAS path.
+        # mtime IS refreshed on dedup: it restarts the orphan
+        # sweep's grace window for a re-referenced old file.
         after = self.physical_blobs()
         self.assertEqual(after, before)
         self.assertEqual(after[0].stat().st_ino, stat_before.st_ino)
-        self.assertEqual(after[0].stat().st_mtime_ns,
-                         stat_before.st_mtime_ns)
+        self.assertGreaterEqual(after[0].stat().st_mtime_ns,
+                                stat_before.st_mtime_ns)
         rel = cas_relative_path(digest)
         self.assertEqual(
             rel, f"blobs/{digest[:2]}/{digest[2:4]}/{digest}.enc")
@@ -2198,6 +2200,29 @@ class OrphanSweepTest(unittest.TestCase):
         stats = sweep_orphans(self.db, self.store, grace_seconds=0,
                               dry_run=True)
         self.assertEqual(stats["would_delete"], 1)
+        self.assertEqual(stats["deleted"], 0)
+        self.assertTrue(self.store.path_for(rel).is_file())
+
+    def test_dedup_reupload_of_old_orphan_survives_sweep(self):
+        # Race from the 2026-12-27 report: content already on disk
+        # as an old orphan is re-uploaded; dedup must refresh its
+        # mtime (grace restarts) so a sweep that snapshotted the
+        # referenced set before add_blob cannot delete it.
+        import io
+        content = b"reuploaded"
+        rel = self._cas_file(content, age_seconds=7200)
+        rel2, digest = self.store.put_stream(
+            io.BytesIO(content), len(content))
+        self.assertEqual(rel2, rel)
+        stats = sweep_orphans(self.db, self.store, grace_seconds=3600)
+        self.assertEqual(stats["deleted"], 0)
+        self.assertTrue(self.store.path_for(rel).is_file())
+        # And once the row lands it is referenced, grace or not.
+        record, _ = self.db.create_file_idempotent(
+            self.album, self.owner["id"], len(content), digest, b"wrap")
+        self.db.add_blob(record["id"], "original", rel,
+                         len(content), digest)
+        stats = sweep_orphans(self.db, self.store, grace_seconds=0)
         self.assertEqual(stats["deleted"], 0)
         self.assertTrue(self.store.path_for(rel).is_file())
 
