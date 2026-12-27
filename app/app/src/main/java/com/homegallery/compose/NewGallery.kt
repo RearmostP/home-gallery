@@ -12,9 +12,10 @@ import android.webkit.MimeTypeMap
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.ContentTransform
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.VectorConverter
@@ -29,6 +30,7 @@ import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -59,8 +61,10 @@ import androidx.compose.foundation.layout.statusBars
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.pager.HorizontalPager
@@ -517,13 +521,19 @@ private fun EncImage(
     Box(modifier.background(NCard), contentAlignment = Alignment.Center) {
         val bmp = bitmap
         val ph = placeholder
-        if (bmp == null && ph != null) {
+        // fade עדין כשהתמונה מגיעה (1.21.3): ה-placeholder נשאר מתחת
+        // עד שגמר ה-fade, בלי pop חד.
+        val imgAlpha by animateFloatAsState(
+            if (bmp != null) 1f else 0f,
+            tween(160, easing = FastOutSlowInEasing), label = "thumb")
+        if (ph != null && (bmp == null || imgAlpha < 1f)) {
             Image(ph.asImageBitmap(), null,
                 contentScale = contentScale, modifier = Modifier.fillMaxSize())
         }
         if (bmp != null) {
-            Image(bmp.asImageBitmap(), null,
-                contentScale = contentScale, modifier = Modifier.fillMaxSize())
+            Image(bmp.asImageBitmap(), null, contentScale = contentScale,
+                modifier = Modifier.fillMaxSize()
+                    .graphicsLayer { alpha = imgAlpha })
         } else if (ph == null) {
             Icon(Icons.Outlined.Image, null, tint = Color(0xFF55565C),
                 modifier = Modifier.size(26.dp))
@@ -571,6 +581,7 @@ internal fun NField(
 @Composable
 private fun NPhotoGrid(
     items: List<PhotoItem>, cols: Int, grouped: Boolean,
+    state: LazyGridState,
     selected: Set<String>, favoriteIds: Set<String>,
     header: (@Composable () -> Unit)? = null,
     onCols: (Int) -> Unit,
@@ -600,6 +611,7 @@ private fun NPhotoGrid(
         out
     }
     LazyVerticalGrid(
+        state = state,
         columns = GridCells.Fixed(cols),
         contentPadding = PaddingValues(bottom = 112.dp),
         horizontalArrangement = Arrangement.spacedBy(2.dp),
@@ -2456,12 +2468,22 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
         openAlbumId != null -> "album:$openAlbumId"
         else -> "tab:$tab"
     }
-    val screenAnim = remember { Animatable(1f) }
-    LaunchedEffect(screenKey) {
-        screenAnim.snapTo(0f)
-        screenAnim.animateTo(1f, tween(300,
-            easing = CubicBezierEasing(0.2f, 0.9f, 0.3f, 1f)))
+    // מעבר מסכים אחיד (תיקון 1.21.3): AnimatedContent עושה crossfade
+    // אמיתי — המסך הישן יוצר (fadeOut) והחדש נכנס (fadeIn) באותה עקומה,\n    // בלי פריים שבו ה-alpha הישן נשאר על התוכן החדש (ה"רפאים") ובלי
+    // snap אחרי החלפת התוכן (הקפיצה). החלקה עדינה it/14 כך שהכותרת
+    // לא טסת יותר מדי. משך קצר ואחיד בכל המסכים.
+    val screenTransition = remember {
+        (fadeIn(tween(200, easing = FastOutSlowInEasing)) +
+            slideInVertically(tween(240,
+                easing = FastOutSlowInEasing)) { it / 14 }) togetherWith
+        (fadeOut(tween(150, easing = FastOutSlowInEasing)) +
+            slideOutVertically(tween(200,
+                easing = FastOutSlowInEasing)) { it / 14 })
     }
+    // מצבי גלילה פר-מסך (1.21.3): נשמרים ברמת ההורה כך שחזרה מאלבום/
+    // טאב/סל לא תקפץ לראש הרשימה.
+    val gridStates = remember { mutableMapOf<String, LazyGridState>() }
+    val listStates = remember { mutableMapOf<String, LazyListState>() }
 
     Box(Modifier.fillMaxSize().background(NB)) {
         if (!unlocked) {
@@ -2596,18 +2618,16 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                 Spacer(Modifier.height(24.dp))
             }
         } else {
-            val openAlbum = albums.firstOrNull { it.id == openAlbumId }
-            val manageAlbum = albums.firstOrNull { it.id == manageId }
-            Column(Modifier.fillMaxSize().graphicsLayer {
-                val v = screenAnim.value
-                alpha = v
-                translationY = (1f - v) * 42f
-                scaleX = 0.985f + 0.015f * v
-                scaleY = 0.985f + 0.015f * v
-                transformOrigin = TransformOrigin(0.5f, 0.42f)
-            }) {
+            AnimatedContent(
+                targetState = screenKey,
+                transitionSpec = { screenTransition },
+                label = "screen"
+            ) { screen ->
+                // רקע אטום לכל מסך: במהלך ה-crossfade המסך הנכנס מסתיר
+                // את הישן במקום לחשוף דרכו (ה"רפאים" של הגריד/האלבומים).
+                Column(Modifier.fillMaxSize().background(NB)) {
                 when {
-                    zipMappingOpen -> {
+                    screen == "zip-mapping" -> {
                         ZipMappingScreen(
                             albums = albums,
                             ensureAlbum = { name ->
@@ -2618,7 +2638,13 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                             showToast = { showToast(it) }
                         )
                     }
-                    settingsOpen -> {
+                    screen.startsWith("settings:") -> {
+                        // קריאת העמוד מתוך המפתח (לא מה-state החי) כדי
+                        // שהמסך הישן לא "יזנק" לעמוד החדש באמצע המעבר.
+                        val page = SettingsPage.values().firstOrNull {
+                            it.name ==
+                                screen.removePrefix("settings:")
+                        } ?: SettingsPage.Main
                         Row(Modifier.fillMaxWidth()
                             .windowInsetsPadding(WindowInsets.statusBars)
                             .padding(14.dp),
@@ -2629,7 +2655,7 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                                 } else settingsOpen = false
                             }
                             Spacer(Modifier.width(12.dp))
-                            Text(settingsPage.title, color = NTxt,
+                            Text(page.title, color = NTxt,
                                 fontSize = 24.sp,
                                 fontWeight = FontWeight.Bold)
                         }
@@ -2643,9 +2669,14 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                                     EncThumbCache.size(context)
                             }
                         }
-                        LazyColumn(Modifier.fillMaxSize(),
+                        LazyColumn(
+                            state = listStates.getOrPut(
+                                "settings:$page") {
+                                LazyListState()
+                            },
+                            modifier = Modifier.fillMaxSize(),
                             contentPadding = PaddingValues(bottom = 44.dp)) {
-                            when (settingsPage) {
+                            when (page) {
                                 SettingsPage.Main -> item {
                                     SettingsAccountHeader(
                                         info?.displayName ?: "—") {
@@ -2872,7 +2903,10 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                             }
                         }
                     }
-                    manageAlbum != null -> {
+                    screen.startsWith("manage:") -> {
+                        val manageAlbum = albums.firstOrNull {
+                            it.id == screen.removePrefix("manage:")
+                        } ?: return@Column
                         AlbumManage(
                             album = manageAlbum,
                             items = itemsFor(manageAlbum),
@@ -2927,8 +2961,9 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                             onSharingChanged = { loadAll() }
                         )
                     }
-                    trashMode != null -> {
-                        val privateTrash = trashMode == "private"
+                    screen.startsWith("trash:") -> {
+                        val privateTrash =
+                            screen.removePrefix("trash:") == "private"
                         Row(Modifier.fillMaxWidth()
                             .windowInsetsPadding(WindowInsets.statusBars)
                             .padding(14.dp),
@@ -2957,6 +2992,10 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                             }
                         } else {
                             NPhotoGrid(trashItems, cols, grouped = false,
+                                state = gridStates.getOrPut(
+                                    "trash:$trashMode") {
+                                    LazyGridState()
+                                },
                                 selected = selected,
                                 favoriteIds = favoriteSourceIds,
                                 onCols = { setCols(it) },
@@ -2974,7 +3013,10 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                                 })
                         }
                     }
-                    openAlbum != null -> {
+                    screen.startsWith("album:") -> {
+                        val openAlbum = albums.firstOrNull {
+                            it.id == screen.removePrefix("album:")
+                        } ?: return@Column
                         val items = itemsFor(openAlbum)
                         Row(Modifier.fillMaxWidth()
                             .windowInsetsPadding(WindowInsets.statusBars)
@@ -3015,6 +3057,10 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                             }
                         } else {
                             NPhotoGrid(items, cols, grouped = false,
+                                state = gridStates.getOrPut(
+                                    "album:${openAlbum.id}") {
+                                    LazyGridState()
+                                },
                                 selected = selected,
                                 favoriteIds = favoriteSourceIds,
                                 onCols = { setCols(it) },
@@ -3032,7 +3078,7 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                                 })
                         }
                     }
-                    tab == NTab.Albums -> {
+                    screen == "tab:albums" -> {
                         Row(Modifier.fillMaxWidth()
                             .windowInsetsPadding(WindowInsets.statusBars)
                             .padding(14.dp),
@@ -3134,6 +3180,8 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                                 }
                             }
                             LazyVerticalGrid(
+                                state = gridStates.getOrPut(
+                                    "albums-tab") { LazyGridState() },
                                 columns = GridCells.Fixed(2),
                                 contentPadding = PaddingValues(
                                     start = 16.dp, end = 16.dp, bottom = 112.dp),
@@ -3284,6 +3332,9 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                                         textAlign = TextAlign.Center)
                                 }
                             else -> NPhotoGrid(items, cols, grouped = true,
+                                state = gridStates.getOrPut("photos") {
+                                    LazyGridState()
+                                },
                                 selected = selected,
                                 favoriteIds = favoriteSourceIds,
                                 onCols = { setCols(it) },
@@ -3302,6 +3353,7 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                         }
                     }
                 }
+                }
             }
 
             // פאנל תחתון שקוף, בלי הגדרות וניהול וסל ופרטי פתוח.
@@ -3309,14 +3361,17 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                 trashMode == null &&
                 albums.firstOrNull { it.id == openAlbumId }?.kind != "private"
             AnimatedVisibility(showNav && selected.isEmpty(),
-                enter = slideInVertically(tween(300,
-                    easing = CubicBezierEasing(0.2f, 0.9f, 0.3f, 1.15f))) {
-                    it / 2 } + fadeIn(tween(200)) +
-                    scaleIn(tween(300), initialScale = 0.96f,
+                enter = slideInVertically(tween(240,
+                    easing = FastOutSlowInEasing)) { it / 3 } +
+                    fadeIn(tween(200)) +
+                    scaleIn(tween(240, easing = FastOutSlowInEasing),
+                        initialScale = 0.97f,
                         transformOrigin = TransformOrigin(0.5f, 1f)),
-                exit = slideOutVertically(tween(200)) { it / 2 } +
+                exit = slideOutVertically(tween(180,
+                    easing = FastOutSlowInEasing)) { it / 4 } +
                     fadeOut(tween(140)) +
-                    scaleOut(tween(200), targetScale = 0.96f,
+                    scaleOut(tween(180, easing = FastOutSlowInEasing),
+                        targetScale = 0.97f,
                         transformOrigin = TransformOrigin(0.5f, 1f)),
                 modifier = Modifier.align(Alignment.BottomCenter)) {
                 Box(Modifier
@@ -3342,14 +3397,17 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                 }
             }
             AnimatedVisibility(selected.isNotEmpty(),
-                enter = slideInVertically(tween(300,
-                    easing = CubicBezierEasing(0.2f, 0.9f, 0.3f, 1.15f))) {
-                    it / 2 } + fadeIn(tween(200)) +
-                    scaleIn(tween(300), initialScale = 0.96f,
+                enter = slideInVertically(tween(240,
+                    easing = FastOutSlowInEasing)) { it / 3 } +
+                    fadeIn(tween(200)) +
+                    scaleIn(tween(240, easing = FastOutSlowInEasing),
+                        initialScale = 0.97f,
                         transformOrigin = TransformOrigin(0.5f, 1f)),
-                exit = slideOutVertically(tween(200)) { it / 2 } +
+                exit = slideOutVertically(tween(180,
+                    easing = FastOutSlowInEasing)) { it / 4 } +
                     fadeOut(tween(140)) +
-                    scaleOut(tween(200), targetScale = 0.96f,
+                    scaleOut(tween(180, easing = FastOutSlowInEasing),
+                        targetScale = 0.97f,
                         transformOrigin = TransformOrigin(0.5f, 1f)),
                 modifier = Modifier.align(Alignment.BottomCenter)) {
                 val allItems = when {
@@ -3420,15 +3478,17 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
             .padding(bottom = 104.dp, start = 14.dp, end = 14.dp),
             contentAlignment = Alignment.BottomCenter) {
             AnimatedVisibility(menuOpen,
-                enter = slideInVertically(tween(300,
-                    easing = CubicBezierEasing(
-                        0.2f, 0.9f, 0.3f, 1.15f))) { 72 } +
-                    fadeIn(tween(220)) +
-                    scaleIn(tween(300), initialScale = 0.98f,
+                enter = slideInVertically(tween(240,
+                    easing = FastOutSlowInEasing)) { 72 } +
+                    fadeIn(tween(200)) +
+                    scaleIn(tween(240, easing = FastOutSlowInEasing),
+                        initialScale = 0.98f,
                         transformOrigin = TransformOrigin(0.5f, 1f)),
-                exit = slideOutVertically(tween(220)) { 72 } +
+                exit = slideOutVertically(tween(200,
+                    easing = FastOutSlowInEasing)) { 72 } +
                     fadeOut(tween(160)) +
-                    scaleOut(tween(220), targetScale = 0.98f,
+                    scaleOut(tween(200, easing = FastOutSlowInEasing),
+                        targetScale = 0.98f,
                         transformOrigin = TransformOrigin(0.5f, 1f))) {
                     Row(Modifier.fillMaxWidth()
                         .clip(RoundedCornerShape(28.dp))
@@ -3459,12 +3519,12 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
         }
 
         AnimatedVisibility(viewerOpen && viewerItems.isNotEmpty(),
-            enter = fadeIn(tween(240)) +
-                scaleIn(tween(300,
-                    easing = CubicBezierEasing(0.2f, 0.9f, 0.3f, 1f)),
-                    initialScale = 0.96f),
-            exit = fadeOut(tween(180)) +
-                scaleOut(tween(220), targetScale = 0.97f)) {
+            enter = fadeIn(tween(200)) +
+                scaleIn(tween(240, easing = FastOutSlowInEasing),
+                    initialScale = 0.97f),
+            exit = fadeOut(tween(160)) +
+                scaleOut(tween(200, easing = FastOutSlowInEasing),
+                    targetScale = 0.97f)) {
             key(viewerItems.map { it.file.id }.hashCode()) {
                 NViewer(viewerItems, viewerIndex, trashMode != null,
                     myId = Account.info(context)?.userId,
