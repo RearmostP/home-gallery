@@ -36,6 +36,7 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -540,7 +541,7 @@ private fun NGlassButton(icon: ImageVector, label: String, onClick: () -> Unit) 
 }
 
 @Composable
-private fun NField(
+internal fun NField(
     value: String, onChange: (String) -> Unit, label: String,
     password: Boolean = false
 ) {
@@ -1002,6 +1003,7 @@ internal fun appVersionName(context: android.content.Context): String =
         "—"
     }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun NewGalleryApp(onSignOut: () -> Unit) {
     val context = LocalContext.current
@@ -1038,6 +1040,27 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
         mutableStateOf<List<PhotoItem>>(emptyList())
     }
     var newAlbumOpen by remember { mutableStateOf(false) }
+    // קטגוריות אלבומים (1.21.0): נשמרות מקומית בלבד, ממופה לפי
+    // album id. ברירת מחדל (main/favorites/private) לא משויכות.
+    var categories by remember {
+        mutableStateOf(AlbumCategoryStore.loadCategories(context))
+    }
+    var albumCategory by remember {
+        mutableStateOf(AlbumCategoryStore.loadAssignments(context))
+    }
+    var activeCategory by remember { mutableStateOf<String?>(null) }
+    var categoryDialogAlbum by remember {
+        mutableStateOf<EncAlbum?>(null)
+    }
+    var newCategoryOpen by remember { mutableStateOf(false) }
+    var categoryAfterCreate by remember { mutableStateOf(false) }
+    var renameCategory by remember {
+        mutableStateOf<AlbumCategory?>(null)
+    }
+    var deleteCategory by remember {
+        mutableStateOf<AlbumCategory?>(null)
+    }
+    var chipMenu by remember { mutableStateOf<AlbumCategory?>(null) }
     var selected by remember { mutableStateOf<Set<String>>(emptySet()) }
     var viewerItems by remember { mutableStateOf<List<PhotoItem>>(emptyList()) }
     var viewerIndex by remember { mutableIntStateOf(0) }
@@ -1073,6 +1096,58 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
     }
     fun setCols(c: Int) {
         cols = c.coerceIn(2, 7); prefs.edit().putInt("cols", cols).apply()
+    }
+
+    // ---- פעולות קטגוריות (מקומי בלבד, בלי רשת) ----
+
+    /** שיוך אלבום לקטגוריה; null מסיר את השיוך. נשמר מיד. */
+    fun assignAlbumCategory(albumId: String, categoryId: String?) {
+        val next = albumCategory.toMutableMap()
+        if (categoryId == null) next.remove(albumId)
+        else next[albumId] = categoryId
+        albumCategory = next
+        AlbumCategoryStore.saveAssignments(context, next)
+    }
+
+    /** יצירת קטגוריה חדשה; null אם השם ריק או כבר קיים. */
+    fun createCategory(name: String): AlbumCategory? {
+        val trimmed = name.trim()
+        if (trimmed.isBlank()) return null
+        if (categories.any {
+                it.name.equals(trimmed, ignoreCase = true) }) {
+            showToast("כבר יש קטגוריה בשם הזה")
+            return null
+        }
+        val cat = AlbumCategoryStore.newCategory(trimmed)
+        categories = categories + cat
+        AlbumCategoryStore.saveCategories(context, categories)
+        return cat
+    }
+
+    fun renameCategoryTo(cat: AlbumCategory, name: String): Boolean {
+        val trimmed = name.trim()
+        if (trimmed.isBlank() || trimmed == cat.name) return false
+        if (categories.any { it.id != cat.id &&
+                it.name.equals(trimmed, ignoreCase = true) }) {
+            showToast("כבר יש קטגוריה בשם הזה")
+            return false
+        }
+        categories = categories.map {
+            if (it.id == cat.id) it.copy(name = trimmed) else it
+        }
+        AlbumCategoryStore.saveCategories(context, categories)
+        return true
+    }
+
+    /** מחיקת קטגוריה: האלבומים לא נמחקים, רק מאבדים שיוך. */
+    fun deleteCategoryNow(cat: AlbumCategory) {
+        categories = categories.filter { it.id != cat.id }
+        AlbumCategoryStore.saveCategories(context, categories)
+        val next = albumCategory.filterValues { it != cat.id }
+        albumCategory = next
+        AlbumCategoryStore.saveAssignments(context, next)
+        if (activeCategory == cat.id) activeCategory = null
+        showToast("הקטגוריה נמחקה; האלבומים נשארו ללא שיוך")
     }
 
     fun albumMetaJson(album: EncAlbum): JSONObject = JSONObject()
@@ -1517,6 +1592,9 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
         settingsPage = SettingsPage.Main; manageId = null
         selected = emptySet(); viewerOpen = false; menuOpen = false
         filesByAlbum = emptyMap()
+        activeCategory = null; categoryDialogAlbum = null
+        chipMenu = null; newCategoryOpen = false
+        renameCategory = null; deleteCategory = null
     }
 
     fun closePrivate() {
@@ -2335,6 +2413,10 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
             zipMappingOpen -> zipMappingOpen = false
             viewerOpen -> viewerOpen = false
             menuOpen -> menuOpen = false
+            categoryDialogAlbum != null -> categoryDialogAlbum = null
+            newCategoryOpen -> newCategoryOpen = false
+            renameCategory != null -> renameCategory = null
+            deleteCategory != null -> deleteCategory = null
             selected.isNotEmpty() -> selected = emptySet()
             manageId != null -> manageId = null
             settingsOpen -> {
@@ -2879,10 +2961,77 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                 }
                             }
                         } else {
+                            // מועדפים תמיד מוצגים; אלבומים רגילים
+                            // מסוננים לפי הקטגוריה הפעילה.
                             val visible = albums.filter {
-                                it.kind == "favorites" || it.kind == "regular"
+                                it.kind == "favorites" ||
+                                    (it.kind == "regular" &&
+                                        (activeCategory == null ||
+                                            albumCategory[it.id] ==
+                                                activeCategory))
                             }.sortedBy {
                                 if (it.kind == "favorites") 0 else 1
+                            }
+                            Column(Modifier.fillMaxSize()) {
+                            Box(Modifier.fillMaxWidth()) {
+                                Row(Modifier.fillMaxWidth()
+                                    .horizontalScroll(rememberScrollState())
+                                    .padding(horizontal = 14.dp),
+                                    horizontalArrangement =
+                                        Arrangement.spacedBy(8.dp),
+                                    verticalAlignment =
+                                        Alignment.CenterVertically) {
+                                    CategoryChip("הכול",
+                                        activeCategory == null,
+                                        onClick = {
+                                            activeCategory = null
+                                        })
+                                    categories.forEach { cat ->
+                                        CategoryChip(cat.name,
+                                            activeCategory == cat.id,
+                                            onClick = {
+                                                activeCategory = cat.id
+                                            },
+                                            onLongClick = {
+                                                chipMenu = cat
+                                            })
+                                    }
+                                    CategoryChip("+", false,
+                                        onClick = {
+                                            categoryAfterCreate = false
+                                            newCategoryOpen = true
+                                        })
+                                }
+                                // לחיצה ארוכה על צ'יפ: ניהול הקטגוריה.
+                                DropdownMenu(
+                                    expanded = chipMenu != null,
+                                    onDismissRequest = { chipMenu = null },
+                                    containerColor = Color(0xF21F1F23),
+                                    shape = RoundedCornerShape(
+                                        Coss.RadiusSmall),
+                                    border = androidx.compose.foundation
+                                        .BorderStroke(1.dp, Coss.Border)) {
+                                    chipMenu?.let { cat ->
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text("שינוי שם",
+                                                    color = NTxt)
+                                            },
+                                            onClick = {
+                                                renameCategory = cat
+                                                chipMenu = null
+                                            })
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text("מחיקה",
+                                                    color = NDanger)
+                                            },
+                                            onClick = {
+                                                deleteCategory = cat
+                                                chipMenu = null
+                                            })
+                                    }
+                                }
                             }
                             LazyVerticalGrid(
                                 columns = GridCells.Fixed(2),
@@ -2898,10 +3047,19 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                     val cover = albumItems.firstOrNull {
                                         it.file.id == album.coverFileId
                                     } ?: albumItems.firstOrNull()
-                                    Column(Modifier.clickable {
-                                        openAlbumId = album.id
-                                        selected = emptySet()
-                                    }) {
+                                    Column(Modifier.combinedClickable(
+                                        onClick = {
+                                            openAlbumId = album.id
+                                            selected = emptySet()
+                                        },
+                                        onLongClick = {
+                                            if (album.kind == "regular") {
+                                                haptic.performHapticFeedback(
+                                                    HapticFeedbackType.LongPress)
+                                                categoryDialogAlbum = album
+                                            }
+                                        }
+                                    )) {
                                         Box(Modifier.fillMaxWidth()
                                             .aspectRatio(1f)
                                             .clip(RoundedCornerShape(20.dp))
@@ -2929,6 +3087,27 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                                         .padding(horizontal = 8.dp,
                                                             vertical = 3.dp))
                                             }
+                                            // כפתור ⋯ יחיד לניהול הקטגוריה.
+                                            if (album.kind == "regular") {
+                                                Box(Modifier
+                                                    .align(Alignment.TopEnd)
+                                                    .padding(8.dp)
+                                                    .size(30.dp)
+                                                    .clip(CircleShape)
+                                                    .background(Color(0x99000000))
+                                                    .clickable {
+                                                        categoryDialogAlbum = album
+                                                    },
+                                                    contentAlignment =
+                                                        Alignment.Center) {
+                                                    Icon(
+                                                        Icons.Outlined.MoreVert,
+                                                        "קטגוריה",
+                                                        tint = Color.White,
+                                                        modifier = Modifier
+                                                            .size(16.dp))
+                                                }
+                                            }
                                         }
                                         Text(album.displayName, color = NTxt,
                                             fontSize = 14.sp,
@@ -2945,6 +3124,7 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                                     }
                                 }
                             }
+                            } // Column: שורת צ'יפים + גריד
                         }
                     }
                     else -> {
@@ -3414,6 +3594,80 @@ fun NewGalleryApp(onSignOut: () -> Unit) {
                     Text("ביטול", color = NDim)
                 }
             })
+    }
+
+    // ---- דיאלוגי קטגוריות ----
+    categoryDialogAlbum?.let { album ->
+        AlbumCategoryDialog(
+            albumName = album.displayName,
+            categories = categories,
+            currentCategoryId = albumCategory[album.id],
+            onAssign = { catId ->
+                assignAlbumCategory(album.id, catId)
+                categoryDialogAlbum = null
+                showToast(if (catId == null) "השיוך הוסר"
+                    else "האלבום שויך לקטגוריה")
+            },
+            onCreateNew = {
+                categoryAfterCreate = true
+                newCategoryOpen = true
+            },
+            onDismiss = { categoryDialogAlbum = null }
+        )
+    }
+
+    if (newCategoryOpen) {
+        CategoryNameDialog(
+            title = "קטגוריה חדשה",
+            initial = "",
+            confirmLabel = "צור",
+            onConfirm = { name ->
+                val cat = createCategory(name)
+                if (cat != null) {
+                    if (categoryAfterCreate) {
+                        categoryDialogAlbum?.let {
+                            assignAlbumCategory(it.id, cat.id)
+                        }
+                        showToast("הקטגוריה נוצרה והאלבום שויך אליה")
+                    } else {
+                        showToast("הקטגוריה נוצרה")
+                    }
+                    categoryDialogAlbum = null
+                }
+                newCategoryOpen = false
+                categoryAfterCreate = false
+            },
+            onDismiss = {
+                newCategoryOpen = false
+                categoryAfterCreate = false
+            }
+        )
+    }
+
+    renameCategory?.let { cat ->
+        CategoryNameDialog(
+            title = "שינוי שם קטגוריה",
+            initial = cat.name,
+            confirmLabel = "שמור",
+            onConfirm = { name ->
+                if (renameCategoryTo(cat, name)) {
+                    showToast("השם שונה")
+                }
+                renameCategory = null
+            },
+            onDismiss = { renameCategory = null }
+        )
+    }
+
+    deleteCategory?.let { cat ->
+        DeleteCategoryDialog(
+            category = cat,
+            onConfirm = {
+                deleteCategoryNow(cat)
+                deleteCategory = null
+            },
+            onDismiss = { deleteCategory = null }
+        )
     }
 }
 
