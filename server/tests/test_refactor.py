@@ -840,6 +840,10 @@ class TrashAndAlbumManageTest(unittest.TestCase):
                 code, _ = call("PUT", f"/albums/{main_id}/meta",
                                {"encrypted_meta": b64(b"new-meta")}, auth)
                 self.assertEqual(code, 200)
+                # GET must never mutate: the meta route is PUT-only.
+                code, _ = call("GET", f"/albums/{main_id}/meta",
+                               headers=auth)
+                self.assertEqual(code, 404)
                 code, out = call("GET", f"/albums/{main_id}/members", headers=auth)
                 self.assertEqual(code, 200)
                 self.assertEqual(len(out["members"]), 1)
