@@ -1033,6 +1033,13 @@ class GalleryDB:
             "SELECT COUNT(*) FROM blobs WHERE relative_path=?",
             (relative_path,)).fetchone()[0]
 
+    def list_referenced_blob_paths(self) -> set[str]:
+        """Every relative_path some blobs row still references.
+        The CAS orphan sweep (blobs.sweep_orphans) deletes physical
+        files outside this set; one query feeds the whole sweep."""
+        return {r[0] for r in self.conn.execute(
+            "SELECT DISTINCT relative_path FROM blobs").fetchall()}
+
     def delete_album(self, album_id: str, owner_id: str) -> None:
         """Delete an empty regular album (undo of a ZIP upload that
         created it). Owner-only, never a default/trash album, and

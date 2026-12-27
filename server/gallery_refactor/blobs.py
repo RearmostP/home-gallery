@@ -17,9 +17,11 @@ idempotently and without losing a file that is missing on disk.
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shutil
 import sys
+import time
 import uuid
 from pathlib import Path
 
@@ -138,6 +140,67 @@ class BlobStore:
             except OSError:
                 break
             parent = parent.parent
+
+
+def sweep_orphans(db, store: "BlobStore", *,
+                  grace_seconds: float = 3600.0,
+                  dry_run: bool = False) -> dict:
+    """Delete CAS files no blobs row references any more.
+
+    One mechanism, two leak paths (2026-12-27 review #4/#5):
+    - a blob stored to disk whose add_blob row never landed
+      (failed insert after put_stream succeeded);
+    - physical files left behind when trash/empty or permanent
+      delete crashed between row deletion and file deletion.
+
+    Only files matching the CAS layout are touched; legacy
+    blobs/<album>/<file> paths are left to migrate_to_cas. A file
+    younger than grace_seconds is skipped: an upload stores the
+    blob before its DB row exists, so a just-landed file may still
+    be referenced seconds from now.
+    """
+    referenced = db.list_referenced_blob_paths()
+    root = store.root.resolve()
+    cas_root = root / "blobs"
+    stats = {"scanned": 0, "deleted": 0, "would_delete": 0,
+             "kept_referenced": 0, "kept_grace": 0,
+             "kept_legacy": 0, "errors": 0}
+    if not cas_root.is_dir():
+        return stats
+    now = time.time()
+    for dirpath, _dirnames, filenames in os.walk(cas_root):
+        for name in filenames:
+            path = Path(dirpath) / name
+            rel = path.relative_to(root).as_posix()
+            if not is_cas_path(rel):
+                stats["kept_legacy"] += 1
+                continue
+            stats["scanned"] += 1
+            if rel in referenced:
+                stats["kept_referenced"] += 1
+                continue
+            try:
+                age = now - path.stat().st_mtime
+            except OSError:
+                stats["errors"] += 1
+                continue
+            if age < grace_seconds:
+                stats["kept_grace"] += 1
+                continue
+            if dry_run:
+                stats["would_delete"] += 1
+                continue
+            # Re-check right before deleting: a dedup upload may
+            # have re-referenced this old file after the snapshot.
+            if db.count_blob_path(rel):
+                stats["kept_referenced"] += 1
+                continue
+            try:
+                store.delete(rel)
+                stats["deleted"] += 1
+            except OSError:
+                stats["errors"] += 1
+    return stats
 
 
 def migrate_to_cas(db, store: BlobStore) -> dict:

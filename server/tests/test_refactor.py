@@ -13,7 +13,8 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from gallery_refactor.blobs import (BlobStore, cas_relative_path,
-                                    is_cas_path, migrate_to_cas)
+                                    is_cas_path, migrate_to_cas,
+                                    sweep_orphans)
 from gallery_refactor.db import DefaultAlbumError, GalleryDB
 from gallery_refactor.permissions import Denied, require
 from gallery_refactor.server import serve
@@ -2124,6 +2125,81 @@ class Hardening20261226Test(unittest.TestCase):
             "SELECT last_seen_at FROM sessions").fetchone()[0]
         self.assertGreater(touched, stale)
         self.assertGreaterEqual(touched, recent)
+
+
+class OrphanSweepTest(unittest.TestCase):
+    """CAS orphan sweep (2026-12-27 review #4/#5): one mechanism
+    for both leaks -- a blob whose DB row never landed, and files
+    left behind by a crash between row deletion and physical
+    delete. Only CAS-layout files are touched; a grace window
+    protects blobs whose row has not landed yet."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db = GalleryDB(Path(self.tmp.name) / "gallery.db")
+        self.store = BlobStore(Path(self.tmp.name) / "data")
+        self.owner, _ = self.db.create_user(
+            first_name="RearmostP", last_name="לוי", public_key=b"o" * 32)
+        self.album = self.db.list_default_albums(self.owner["id"])[0]["id"]
+
+    def tearDown(self):
+        self.db.close()
+        self.tmp.cleanup()
+
+    def _cas_file(self, content: bytes, age_seconds: float = 0.0) -> str:
+        import os
+        import time
+        digest = hashlib.sha256(content).hexdigest()
+        rel = cas_relative_path(digest)
+        path = self.store.path_for(rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+        if age_seconds:
+            old = time.time() - age_seconds
+            os.utime(path, (old, old))
+        return rel
+
+    def test_referenced_blob_is_kept(self):
+        content = b"kept"
+        rel = self._cas_file(content)
+        digest = hashlib.sha256(content).hexdigest()
+        record, _ = self.db.create_file_idempotent(
+            self.album, self.owner["id"], len(content), digest, b"wrap")
+        self.db.add_blob(record["id"], "original", rel, len(content), digest)
+        stats = sweep_orphans(self.db, self.store, grace_seconds=0)
+        self.assertEqual(stats["deleted"], 0)
+        self.assertEqual(stats["kept_referenced"], 1)
+        self.assertTrue(self.store.path_for(rel).is_file())
+
+    def test_orphan_older_than_grace_is_deleted(self):
+        rel = self._cas_file(b"orphan", age_seconds=7200)
+        stats = sweep_orphans(self.db, self.store, grace_seconds=3600)
+        self.assertEqual(stats["deleted"], 1)
+        self.assertFalse(self.store.path_for(rel).exists())
+
+    def test_young_file_is_kept(self):
+        rel = self._cas_file(b"young")
+        stats = sweep_orphans(self.db, self.store, grace_seconds=3600)
+        self.assertEqual(stats["deleted"], 0)
+        self.assertEqual(stats["kept_grace"], 1)
+        self.assertTrue(self.store.path_for(rel).is_file())
+
+    def test_legacy_path_is_untouched(self):
+        legacy = "blobs/album123/file456.enc"
+        path = self.store.path_for(legacy)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"legacy")
+        stats = sweep_orphans(self.db, self.store, grace_seconds=0)
+        self.assertEqual(stats["kept_legacy"], 1)
+        self.assertTrue(path.is_file())
+
+    def test_dry_run_deletes_nothing(self):
+        rel = self._cas_file(b"dry", age_seconds=7200)
+        stats = sweep_orphans(self.db, self.store, grace_seconds=0,
+                              dry_run=True)
+        self.assertEqual(stats["would_delete"], 1)
+        self.assertEqual(stats["deleted"], 0)
+        self.assertTrue(self.store.path_for(rel).is_file())
 
 
 if __name__ == "__main__":

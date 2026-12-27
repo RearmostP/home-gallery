@@ -59,13 +59,15 @@ import json
 import mmap
 import re
 import ssl
+import sys
 import tempfile
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
-from .blobs import BlobStore, migrate_to_cas
+from .blobs import BlobStore, migrate_to_cas, sweep_orphans
 from .db import DEFAULT_ALBUM_KINDS, DefaultAlbumError, GalleryDB
 from .permissions import Denied, require
 from .users import (ConflictError, ValidationError, validate_login,
@@ -1347,11 +1349,37 @@ def make_handler(app: App):
     return Handler
 
 
+def _orphan_sweep_loop(app: App, interval_seconds: float,
+                       grace_seconds: float = 3600.0) -> None:
+    """Periodic CAS orphan sweep (2026-12-27 review #4/#5): one
+    mechanism for both leaks -- a blob whose DB row never landed,
+    and files left behind by a crash between row deletion and
+    physical delete. Runs in a daemon thread; never raises."""
+    while True:
+        time.sleep(interval_seconds)
+        try:
+            stats = sweep_orphans(app.db, app.blobs,
+                                  grace_seconds=grace_seconds)
+            if stats["deleted"] or stats["errors"]:
+                print(f"orphan sweep: {stats}", file=sys.stderr)
+        except Exception as exc:  # a sweep failure must not kill the loop
+            print(f"orphan sweep failed: {exc}", file=sys.stderr)
+
+
 def serve(data_dir, host="127.0.0.1", port=8878, https=False,
-          certfile=None, keyfile=None, identity="local"):
-    """HTTPS off by default, per RearmostP's decision."""
+          certfile=None, keyfile=None, identity="local",
+          orphan_sweep_hours=6.0):
+    """HTTPS off by default, per RearmostP's decision.
+
+    orphan_sweep_hours > 0 starts the periodic CAS orphan sweep
+    (blobs.sweep_orphans); 0 disables it."""
     app = App(data_dir, identity=identity)
     httpd = ThreadingHTTPServer((host, port), make_handler(app))
+    if orphan_sweep_hours > 0:
+        threading.Thread(
+            target=_orphan_sweep_loop,
+            args=(app, orphan_sweep_hours * 3600.0),
+            daemon=True).start()
     if https:
         if not certfile or not keyfile:
             raise ValueError("https requires certfile and keyfile")
@@ -1369,7 +1397,9 @@ if __name__ == "__main__":
                    https=os.environ.get("HTTPS") == "1",
                    certfile=os.environ.get("CERTFILE"),
                    keyfile=os.environ.get("KEYFILE"),
-                   identity=os.environ.get("IDENTITY", "local"))
+                   identity=os.environ.get("IDENTITY", "local"),
+                   orphan_sweep_hours=float(
+                       os.environ.get("ORPHAN_SWEEP_HOURS", "6")))
     print(f"gallery on {server.server_address}, https="
           f"{os.environ.get('HTTPS') == '1'}, "
           f"identity={os.environ.get('IDENTITY', 'local')}")
