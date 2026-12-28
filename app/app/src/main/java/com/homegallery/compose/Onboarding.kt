@@ -1,4 +1,4 @@
-package com.rearmostp.homegallery.compose
+package com.homegallery.compose
 
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn

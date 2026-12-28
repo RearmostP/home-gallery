@@ -5,11 +5,11 @@ plugins {
 }
 
 android {
-    namespace = "com.rearmostp.homegallery.compose"
+    namespace = "com.homegallery.compose"
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.rearmostp.homegallery.compose"
+        applicationId = "com.homegallery.compose"
         minSdk = 26
         targetSdk = 34
         versionCode = 47

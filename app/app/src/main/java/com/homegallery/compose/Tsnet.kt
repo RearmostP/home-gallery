@@ -1,4 +1,4 @@
-package com.rearmostp.homegallery.compose
+package com.homegallery.compose
 
 import android.content.Context
 import dev.tsnetandroid.HttpResult
@@ -32,7 +32,7 @@ import java.io.File
  * נוצר עם התג הזה או כשהתג לא הוגדר ב-tagOwners במדיניות, והצומת
  * נתקע בלי להתחבר. מפתח שנוצר עם תג עדיין נותן לצומת את התג
  * מהמפתח עצמו; מפתח רגיל יוצר מכשיר של בעל המפתח. חיבור חשבון שומר על השם
- * הישן rearmostp-gallery-app. "עצור חיבור" מנתק ומנקה מצב ומכבה את
+ * הישן homegallery-app. "עצור חיבור" מנתק ומנקה מצב ומכבה את
  * המתג; חיבור מחדש אחריו דורש מפתח או התחברות בדפדפן. המתג נשאר
  * כוונת חיבור אוטומטי רק כל עוד לא עצרו: בהפעלה הצומת עולה מהמצב
  * השמור באותו מצב חיבור (חשבון/מפתח) בלי התחברות מחדש.
@@ -52,7 +52,7 @@ object GalleryTsnet {
     const val MODE_AUTHKEY = "authkey"
 
     /** שם הצומת בחיבור חשבון (כמו לפני 1.18.0). */
-    const val HOSTNAME = "rearmostp-gallery-app"
+    const val HOSTNAME = "homegallery-app"
 
     /** שם הצומת בחיבור מפתח; לכל בן משפחה אותו שם, Tailscale ממספר. */
     const val AUTHKEY_HOSTNAME = "gallery-app"

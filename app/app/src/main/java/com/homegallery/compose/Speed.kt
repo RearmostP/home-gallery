@@ -1,4 +1,4 @@
-package com.rearmostp.homegallery.compose
+package com.homegallery.compose
 
 import android.app.NotificationChannel
 import android.app.NotificationManager

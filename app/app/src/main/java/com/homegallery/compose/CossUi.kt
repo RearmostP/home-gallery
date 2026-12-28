@@ -1,4 +1,4 @@
-package com.rearmostp.homegallery.compose
+package com.homegallery.compose
 
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border

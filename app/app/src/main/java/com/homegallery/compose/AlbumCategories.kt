@@ -1,4 +1,4 @@
-package com.rearmostp.homegallery.compose
+package com.homegallery.compose
 
 import android.content.Context
 import androidx.compose.animation.animateColorAsState
