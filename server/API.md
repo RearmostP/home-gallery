@@ -36,7 +36,7 @@ Tailscale אופציונלי: השרת מיועד לעבוד גם בלעדיו, 
 - `POST /users` — גוף:
   ```json
   {
-    "first_name": "RearmostP",
+    "first_name": "ישראל",
     "last_name": "לוי",
     "public_key": "<base64, 32-byte X25519>"
   }

@@ -30,7 +30,7 @@ class RefactorTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = GalleryDB(Path(self.tmp.name) / "gallery.db")
         self.owner, _ = self.db.create_user(
-            first_name="RearmostP", last_name="לוי",
+            first_name="ישראל", last_name="לוי",
             public_key=b"o" * 32, tailscale_id="ts-owner")
         self.friend, _ = self.db.create_user(
             first_name="אמא", last_name="לוי",
@@ -43,7 +43,7 @@ class RefactorTest(unittest.TestCase):
     def test_internal_ids_and_names(self):
         self.assertTrue(self.owner["id"])
         self.assertNotEqual(self.owner["id"], "ts-owner")
-        self.assertEqual(self.owner["first_name"], "RearmostP")
+        self.assertEqual(self.owner["first_name"], "ישראל")
         self.assertEqual(self.owner["last_name"], "לוי")
         self.assertTrue(self.owner["fingerprint"])
         names = [u["first_name"] for u in self.db.list_users()]
@@ -90,7 +90,7 @@ class RefactorTest(unittest.TestCase):
         store = BlobStore(self.tmp.name)
         rel, got = store.put(album["id"], record["id"], "original", data, digest)
         self.assertEqual(got, digest)
-        self.assertNotIn("RearmostP", rel)
+        self.assertNotIn("ישראל", rel)
         self.assertEqual(store.get(rel), data)
         with self.assertRaises(ValueError):
             store.put(album["id"], record["id"], "thumb200", data, "0" * 64)
@@ -116,7 +116,7 @@ class RefactorTest(unittest.TestCase):
 
         try:
             code, out = call("POST", "/users", {
-                "tailscale_id": "ts-http", "first_name": "RearmostP",
+                "tailscale_id": "ts-http", "first_name": "ישראל",
                 "last_name": "לוי",
                 "public_key": b64(b"p" * 32)})
             self.assertEqual(code, 201)
@@ -179,7 +179,7 @@ class NewUserIntakeTest(unittest.TestCase):
         self.tmp.cleanup()
 
     def payload(self, **over):
-        body = {"first_name": "  RearmostP ", "last_name": "לוי",
+        body = {"first_name": "  ישראל ", "last_name": "לוי",
                 "public_key": b64(b"k" * 32)}
         body.update(over)
         return body
@@ -189,7 +189,7 @@ class NewUserIntakeTest(unittest.TestCase):
         user, created = self.db.create_user(**fields)
         self.assertTrue(created)
         self.assertTrue(user["id"])
-        self.assertEqual(user["first_name"], "RearmostP")
+        self.assertEqual(user["first_name"], "ישראל")
         self.assertNotIn("email", user)
         self.assertNotIn("phone", user)
         self.assertIsNone(user["tailscale_id"])
@@ -202,7 +202,7 @@ class NewUserIntakeTest(unittest.TestCase):
 
     def test_email_and_phone_rejected_entirely(self):
         # Private gallery: contact details are not collected at all.
-        for field, value in (("email", "rearmostp@example.com"),
+        for field, value in (("email", "user@example.com"),
                              ("phone", "0501234567")):
             with self.assertRaises(ValidationError) as ctx:
                 validate_new_user(self.payload(**{field: value}))
@@ -267,7 +267,7 @@ class NewUserIntakeTest(unittest.TestCase):
             code, out = post(self.payload(password="hunter2"))
             self.assertEqual(code, 400)
             self.assertIn("password", out["fields"])
-            code, out = post(self.payload(email="rearmostp@example.com"))
+            code, out = post(self.payload(email="user@example.com"))
             self.assertEqual(code, 400)
             self.assertIn("email", out["fields"])
         finally:
@@ -284,7 +284,7 @@ class NewUserIntakeTest(unittest.TestCase):
             " fingerprint TEXT, created_at TEXT NOT NULL DEFAULT 'x')")
         conn.execute(
             "INSERT INTO users(id, first_name, last_name, tailscale_id)"
-            " VALUES ('abc123', 'RearmostP', 'לוי', 'ts-old')")
+            " VALUES ('abc123', 'ישראל', 'לוי', 'ts-old')")
         conn.commit()
         conn.close()
         db = GalleryDB(path)
@@ -316,7 +316,7 @@ class NewUserIntakeTest(unittest.TestCase):
         conn.execute(
             "INSERT INTO users(id, first_name, last_name, email,"
             " tailscale_id, public_key, fingerprint)"
-            " VALUES ('keepme', 'RearmostP', 'לוי', 'd@example.com',"
+            " VALUES ('keepme', 'ישראל', 'לוי', 'd@example.com',"
             " 'ts-keep', ?, 'fp')", (b"k" * 32,))
         conn.commit(); conn.close()
         db = GalleryDB(path)
@@ -325,7 +325,7 @@ class NewUserIntakeTest(unittest.TestCase):
             self.assertNotIn("email", cols)
             self.assertNotIn("phone", cols)
             user = db.get_user("keepme")
-            self.assertEqual(user["first_name"], "RearmostP")
+            self.assertEqual(user["first_name"], "ישראל")
             self.assertEqual(len(db.list_default_albums("keepme")), 3)
         finally:
             db.close()
@@ -337,7 +337,7 @@ class DefaultAlbumsTest(unittest.TestCase):
         self.path = Path(self.tmp.name) / "gallery.db"
         self.db = GalleryDB(self.path)
         self.owner, _ = self.db.create_user(
-            first_name="RearmostP", last_name="לוי",
+            first_name="ישראל", last_name="לוי",
             public_key=b"o" * 32, tailscale_id="ts-owner")
         self.friend, _ = self.db.create_user(
             first_name="אמא", last_name="לוי",
@@ -378,7 +378,7 @@ class DefaultAlbumsTest(unittest.TestCase):
     def test_retry_no_duplicate_and_completes_missing(self):
         before = self.db.list_default_albums(self.owner["id"])
         again, created = self.db.create_user(
-            first_name="RearmostP", last_name="לוי",
+            first_name="ישראל", last_name="לוי",
             public_key=b"o" * 32, tailscale_id="ts-owner")
         self.assertFalse(created)
         self.assertEqual(self.db.list_default_albums(again["id"]), before)
@@ -388,7 +388,7 @@ class DefaultAlbumsTest(unittest.TestCase):
             (self.owner["id"],))
         self.db.conn.commit()
         self.db.create_user(
-            first_name="RearmostP", last_name="לוי",
+            first_name="ישראל", last_name="לוי",
             public_key=b"o" * 32, tailscale_id="ts-owner")
         after = self.db.list_default_albums(self.owner["id"])
         self.assertEqual([a["kind"] for a in after], ["main", "favorites", "private"])
@@ -449,7 +449,7 @@ class DefaultAlbumsTest(unittest.TestCase):
             except urllib.error.HTTPError as exc:
                 return exc.code, json.loads(exc.read() or b"{}")
 
-        payload = {"tailscale_id": "ts-http", "first_name": "RearmostP",
+        payload = {"tailscale_id": "ts-http", "first_name": "ישראל",
                    "last_name": "לוי",
                    "public_key": b64(b"p" * 32)}
         try:
@@ -551,7 +551,7 @@ class DefaultAlbumsTest(unittest.TestCase):
         }
         try:
             code, out = call("POST", "/users", {
-                "tailscale_id": "ts-login", "first_name": "RearmostP",
+                "tailscale_id": "ts-login", "first_name": "ישראל",
                 "last_name": "לוי", "public_key": b64(b"z" * 32),
                 "vault": vault})
             self.assertEqual(code, 201)
@@ -559,11 +559,11 @@ class DefaultAlbumsTest(unittest.TestCase):
             # Directory picker lists names, no contact details.
             code, out = call("GET", "/users")
             self.assertEqual(code, 200)
-            self.assertEqual([u["first_name"] for u in out["users"]], ["RearmostP"])
+            self.assertEqual([u["first_name"] for u in out["users"]], ["ישראל"])
             self.assertNotIn("email", out["users"][0])
             # Login by picked user_id and by exact name returns wraps.
             for selector in ({"user_id": login_id},
-                             {"first_name": "RearmostP", "last_name": "לוי"}):
+                             {"first_name": "ישראל", "last_name": "לוי"}):
                 code, out = call("POST", "/login", selector)
                 self.assertEqual(code, 200)
                 self.assertEqual(out["vault"]["password_wrap"]["wrapped"],
@@ -574,7 +574,7 @@ class DefaultAlbumsTest(unittest.TestCase):
                            {"first_name": "אין", "last_name": "כזה"})
             self.assertEqual(code, 404)
             code, out = call("POST", "/login",
-                             {"identifier": "rearmostp@example.com"})
+                             {"identifier": "user@example.com"})
             self.assertEqual(code, 400)
             # Password / recovery key sent to the server are rejected.
             code, out = call("POST", "/login", {
@@ -635,7 +635,7 @@ class EncryptedAlbumTest(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.db = GalleryDB(Path(self.tmp.name) / "gallery.db")
         self.owner, _ = self.db.create_user(
-            first_name="RearmostP", last_name="לוי",
+            first_name="ישראל", last_name="לוי",
             public_key=b"o" * 32, tailscale_id="ts-owner")
         self.friend, _ = self.db.create_user(
             first_name="אמא", last_name="לוי",
@@ -717,7 +717,7 @@ class EncryptedAlbumTest(unittest.TestCase):
 
         try:
             code, out = call("POST", "/users", {
-                "tailscale_id": "ts-enc", "first_name": "RearmostP",
+                "tailscale_id": "ts-enc", "first_name": "ישראל",
                 "last_name": "לוי", "public_key": b64(b"e" * 32)})
             self.assertEqual(code, 201)
             defaults = {a["kind"]: a for a in out["default_albums"]}
@@ -802,7 +802,7 @@ class TrashAndAlbumManageTest(unittest.TestCase):
                     except ValueError: return exc.code, payload
             try:
                 code, out = call("POST", "/users", {
-                    "tailscale_id": "ts-trash", "first_name": "RearmostP",
+                    "tailscale_id": "ts-trash", "first_name": "ישראל",
                     "last_name": "לוי", "public_key": b64(b"t" * 32)})
                 self.assertEqual(code, 201)
                 defaults = {a["kind"]: a for a in out["default_albums"]}
@@ -867,7 +867,7 @@ class SpeedStageTest(unittest.TestCase):
                          daemon=True).start()
         self.base = f"http://127.0.0.1:{port}"
         code, out = self.call("POST", "/users", {
-            "tailscale_id": "ts-speed", "first_name": "RearmostP",
+            "tailscale_id": "ts-speed", "first_name": "ישראל",
             "last_name": "לוי", "public_key": b64(b"s" * 32)})
         self.assertEqual(code, 201)
         self.auth = {"X-Tailscale-Id": "ts-speed", "X-Client": "gallery"}
@@ -1347,17 +1347,17 @@ class AccountSessionTest(unittest.TestCase):
         # Both sign up from the same connection identity (the shared
         # auth key): the second signup must not collide with the
         # first, and each session sees only its own albums.
-        rearmostp, rearmostp_proof = self.signup("RearmostP", b"d", b"1" * 32)
+        owner, owner_proof = self.signup("ישראל", b"d", b"1" * 32)
         mom, mom_proof = self.signup("אמא", b"m", b"2" * 32)
-        self.assertNotEqual(rearmostp["user"]["id"], mom["user"]["id"])
-        self.assertIsNone(rearmostp["user"]["tailscale_id"])
+        self.assertNotEqual(owner["user"]["id"], mom["user"]["id"])
+        self.assertIsNone(owner["user"]["tailscale_id"])
         self.assertIsNone(mom["user"]["tailscale_id"])
-        rearmostp_auth = {"X-Client": "gallery",
-                      "Authorization": "Bearer " + rearmostp["session_token"]}
+        owner_auth = {"X-Client": "gallery",
+                      "Authorization": "Bearer " + owner["session_token"]}
         mom_auth = {"X-Client": "gallery",
                     "Authorization": "Bearer " + mom["session_token"]}
-        code, out = self.call("GET", "/me", headers=rearmostp_auth)
-        self.assertEqual(out["user"]["first_name"], "RearmostP")
+        code, out = self.call("GET", "/me", headers=owner_auth)
+        self.assertEqual(out["user"]["first_name"], "ישראל")
         code, out = self.call("GET", "/albums", headers=mom_auth)
         self.assertEqual(
             sorted(a["kind"] for a in out["albums"]),
@@ -1366,14 +1366,14 @@ class AccountSessionTest(unittest.TestCase):
                             for a in out["albums"]))
         # Mom cannot read RearmostP's private album files, nor upload
         # into his main album, with her own valid session.
-        rearmostp_private = [a for a in rearmostp["default_albums"]
+        owner_private = [a for a in owner["default_albums"]
                          if a["kind"] == "private"][0]["id"]
-        rearmostp_main = [a for a in rearmostp["default_albums"]
+        owner_main = [a for a in owner["default_albums"]
                       if a["kind"] == "main"][0]["id"]
-        code, _ = self.call("GET", f"/albums/{rearmostp_private}/files",
+        code, _ = self.call("GET", f"/albums/{owner_private}/files",
                             headers=mom_auth)
         self.assertEqual(code, 403)
-        code, _ = self.call("POST", f"/albums/{rearmostp_main}/files", {
+        code, _ = self.call("POST", f"/albums/{owner_main}/files", {
             "size_encrypted": 3, "sha256": "0" * 64,
             "wrapped_file_key": b64(b"w")}, mom_auth)
         self.assertEqual(code, 403)
@@ -1388,8 +1388,8 @@ class AccountSessionTest(unittest.TestCase):
         self.assertEqual(out["user"]["first_name"], "אמא")
 
     def test_no_token_wrong_proof_and_scope(self):
-        rearmostp, proof = self.signup("RearmostP", b"d", b"1" * 32)
-        uid = rearmostp["user"]["id"]
+        owner, proof = self.signup("ישראל", b"d", b"1" * 32)
+        uid = owner["user"]["id"]
         # No token: the network alone is not an identity.
         code, _ = self.call("GET", "/albums",
                             headers={"X-Client": "gallery"})
@@ -1403,7 +1403,7 @@ class AccountSessionTest(unittest.TestCase):
             "user_id": uid, "proof": "00" * 32}, {"X-Client": "gallery"})
         self.assertEqual(code, 403)
         # Token is bound to its client kind.
-        token = rearmostp["session_token"]
+        token = owner["session_token"]
         code, _ = self.call("GET", "/albums", headers={
             "X-Client": "ai", "Authorization": "Bearer " + token})
         self.assertEqual(code, 403)
@@ -1424,10 +1424,10 @@ class AccountSessionTest(unittest.TestCase):
         self.assertEqual(code, 403)
 
     def test_signout_and_password_change_revoke(self):
-        rearmostp, proof = self.signup("RearmostP", b"d", b"1" * 32)
-        uid = rearmostp["user"]["id"]
+        owner, proof = self.signup("ישראל", b"d", b"1" * 32)
+        uid = owner["user"]["id"]
         auth = {"X-Client": "gallery",
-                "Authorization": "Bearer " + rearmostp["session_token"]}
+                "Authorization": "Bearer " + owner["session_token"]}
         code, _ = self.call("DELETE", "/session", headers=auth)
         self.assertEqual(code, 200)
         code, _ = self.call("GET", "/albums", headers=auth)
@@ -1450,7 +1450,7 @@ class AccountSessionTest(unittest.TestCase):
         self.assertEqual(code, 403)
 
     def test_expired_session_is_rejected(self):
-        rearmostp, _ = self.signup("RearmostP", b"d", b"1" * 32)
+        owner, _ = self.signup("ישראל", b"d", b"1" * 32)
         db = GalleryDB(Path(self.tmp.name) / "srv-account" / "gallery.db")
         try:
             with db.conn:
@@ -1461,7 +1461,7 @@ class AccountSessionTest(unittest.TestCase):
             db.close()
         code, _ = self.call("GET", "/albums", headers={
             "X-Client": "gallery",
-            "Authorization": "Bearer " + rearmostp["session_token"]})
+            "Authorization": "Bearer " + owner["session_token"]})
         self.assertEqual(code, 403)
 
 
@@ -1476,7 +1476,7 @@ class SharingTest(unittest.TestCase):
         threading.Thread(target=self.httpd.serve_forever,
                          daemon=True).start()
         self.base = f"http://127.0.0.1:{self.httpd.server_address[1]}"
-        self.owner = self.signup("ts-share-owner", "RearmostP", b"o")
+        self.owner = self.signup("ts-share-owner", "ישראל", b"o")
         self.friend = self.signup("ts-share-friend", "אמא", b"f")
         self.other = self.signup("ts-share-other", "אבא", b"g")
         self.auth = {"X-Tailscale-Id": "ts-share-owner",
@@ -1690,7 +1690,7 @@ class Hardening20261226Test(unittest.TestCase):
     def test_repeat_signup_cannot_take_over_account(self):
         base = self.start()
         proof, vault = self.vault(b"m" * 32, b"owner-wrap")
-        signup = {"first_name": "RearmostP", "last_name": "לוי",
+        signup = {"first_name": "ישראל", "last_name": "לוי",
                   "public_key": b64(b"p" * 32), "vault": vault}
         code, out = self.call(base, "POST", "/users", signup)
         self.assertEqual(code, 201)
@@ -1753,7 +1753,7 @@ class Hardening20261226Test(unittest.TestCase):
         # overwritten by the loser.
         path = Path(self.tmp.name) / "race.db"
         db = GalleryDB(path)
-        user, _ = db.create_user(first_name="RearmostP", last_name="לוי",
+        user, _ = db.create_user(first_name="ישראל", last_name="לוי",
                                  public_key=b"p" * 32)
         db.close()
         _, vault_a = self.vault(b"a" * 32, b"wrap-aaaa")
@@ -1838,7 +1838,7 @@ class Hardening20261226Test(unittest.TestCase):
         base = self.start()
         proof, vault = self.vault(b"m" * 32, b"owner-wrap")
         code, out = self.call(base, "POST", "/users", {
-            "first_name": "RearmostP", "last_name": "לוי",
+            "first_name": "ישראל", "last_name": "לוי",
             "public_key": b64(b"p" * 32), "vault": vault})
         self.assertEqual(code, 201)
         auth = {"Authorization": "Bearer " + out["session_token"],
@@ -1855,7 +1855,7 @@ class Hardening20261226Test(unittest.TestCase):
         import gallery_refactor.server as server_mod
         base = self.start(identity="local")
         code, out = self.call(base, "POST", "/users", {
-            "tailscale_id": "ts-hard", "first_name": "RearmostP",
+            "tailscale_id": "ts-hard", "first_name": "ישראל",
             "last_name": "לוי", "public_key": b64(b"p" * 32)})
         self.assertEqual(code, 201)
         auth = {"X-Tailscale-Id": "ts-hard", "X-Client": "gallery"}
@@ -1900,7 +1900,7 @@ class Hardening20261226Test(unittest.TestCase):
         import http.client
         base = self.start(identity="local")
         code, out = self.call(base, "POST", "/users", {
-            "tailscale_id": "ts-up", "first_name": "RearmostP",
+            "tailscale_id": "ts-up", "first_name": "ישראל",
             "last_name": "לוי", "public_key": b64(b"p" * 32)})
         self.assertEqual(code, 201)
         auth = {"X-Tailscale-Id": "ts-up", "X-Client": "gallery"}
@@ -1955,7 +1955,7 @@ class Hardening20261226Test(unittest.TestCase):
         # them. Every spelling must store the identical bytes.
         base = self.start(identity="local")
         code, out = self.call(base, "POST", "/users", {
-            "tailscale_id": "ts-esc", "first_name": "RearmostP",
+            "tailscale_id": "ts-esc", "first_name": "ישראל",
             "last_name": "לוי", "public_key": b64(b"p" * 32)})
         self.assertEqual(code, 201)
         auth = {"X-Tailscale-Id": "ts-esc", "X-Client": "gallery"}
@@ -2013,7 +2013,7 @@ class Hardening20261226Test(unittest.TestCase):
         # rejected instead of taking the first.
         base = self.start(identity="local")
         code, out = self.call(base, "POST", "/users", {
-            "tailscale_id": "ts-struct", "first_name": "RearmostP",
+            "tailscale_id": "ts-struct", "first_name": "ישראל",
             "last_name": "לוי", "public_key": b64(b"p" * 32)})
         self.assertEqual(code, 201)
         auth = {"X-Tailscale-Id": "ts-struct", "X-Client": "gallery"}
@@ -2106,7 +2106,7 @@ class Hardening20261226Test(unittest.TestCase):
     def test_session_touch_is_throttled(self):
         db = GalleryDB(Path(self.tmp.name) / "touch.db")
         self.addCleanup(db.close)
-        user, _ = db.create_user(first_name="RearmostP", last_name="לוי",
+        user, _ = db.create_user(first_name="ישראל", last_name="לוי",
                                  public_key=b"p" * 32)
         token, _ = db.create_session(user["id"], "gallery")
         recent = db.conn.execute(
@@ -2141,7 +2141,7 @@ class OrphanSweepTest(unittest.TestCase):
         self.db = GalleryDB(Path(self.tmp.name) / "gallery.db")
         self.store = BlobStore(Path(self.tmp.name) / "data")
         self.owner, _ = self.db.create_user(
-            first_name="RearmostP", last_name="לוי", public_key=b"o" * 32)
+            first_name="ישראל", last_name="לוי", public_key=b"o" * 32)
         self.album = self.db.list_default_albums(self.owner["id"])[0]["id"]
 
     def tearDown(self):
