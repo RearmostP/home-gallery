@@ -2102,17 +2102,30 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                                 ?: throw RuntimeException("read failed")
                             if (data.size > 95 * 1024 * 1024)
                                 throw RuntimeException("too large")
-                            val takenAt = runCatching {
-                                val exif = ExifInterface(
-                                    ByteArrayInputStream(data))
-                                val raw = exif.getAttribute(
-                                    ExifInterface.TAG_DATETIME_ORIGINAL)
-                                    ?: exif.getAttribute(
-                                        ExifInterface.TAG_DATETIME)
-                                if (raw.isNullOrBlank()) 0L else
-                                    SimpleDateFormat("yyyy:MM:dd HH:mm:ss",
-                                        Locale.US).parse(raw)?.time ?: 0L
-                            }.getOrDefault(0L)
+                            // EXIF, then MediaStore dates (DATE_TAKEN
+                            // millis, DATE_MODIFIED seconds), then a
+                            // date in the file name (screenshots,
+                            // WhatsApp), else 0 = upload time.
+                            var mediaTaken = 0L
+                            var mediaModified = 0L
+                            context.contentResolver.query(
+                                uri, null, null, null, null)?.use { c ->
+                                if (c.moveToFirst()) {
+                                    val tIdx = c.getColumnIndex(
+                                        MediaStore.Images.Media.DATE_TAKEN)
+                                    if (tIdx >= 0)
+                                        mediaTaken = c.getLong(tIdx)
+                                    val mIdx = c.getColumnIndex(
+                                        MediaStore.Images.Media.DATE_MODIFIED)
+                                    if (mIdx >= 0)
+                                        mediaModified = c.getLong(mIdx)
+                                }
+                            }
+                            val takenAt = exifTakenAt(data)
+                                .takeIf { it > 0 }
+                                ?: mediaTaken.takeIf { it > 0 }
+                                ?: (mediaModified * 1000).takeIf { it > 0 }
+                                ?: filenameTakenAt(n)
                             listOf(n, type, data, takenAt)
                         }.let { Quad(it[0] as String, it[1] as String,
                             it[2] as ByteArray, it[3] as Long) }
@@ -2369,18 +2382,8 @@ fun NewGalleryApp(onSignOut: () -> Unit, initialMasterKey: ByteArray? = null) {
                                     "avif" -> "image/avif"
                                     else -> "image/jpeg"
                                 }
-                                val takenAt = runCatching {
-                                    val exif = ExifInterface(
-                                        ByteArrayInputStream(bytes))
-                                    val raw = exif.getAttribute(
-                                        ExifInterface.TAG_DATETIME_ORIGINAL)
-                                        ?: exif.getAttribute(
-                                            ExifInterface.TAG_DATETIME)
-                                    if (raw.isNullOrBlank()) 0L else
-                                        SimpleDateFormat(
-                                            "yyyy:MM:dd HH:mm:ss",
-                                            Locale.US).parse(raw)?.time ?: 0L
-                                }.getOrDefault(0L).takeIf { it > 0 }
+                                val takenAt = exifTakenAt(bytes)
+                                    .takeIf { it > 0 }
                                     ?: entry.time.coerceAtLeast(0L)
                                 val (thumbs, w, h) =
                                     withContext(Dispatchers.Default) {

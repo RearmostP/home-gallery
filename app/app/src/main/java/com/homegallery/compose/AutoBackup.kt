@@ -763,8 +763,13 @@ class BackupWorker(ctx: Context, params: WorkerParameters) :
         val albumKey = AutoBackupKeys.load(ctx, target.albumId)
             ?: throw RuntimeException("פתח את הגלריה כדי לחבר מחדש")
         try {
+            // DATE_MODIFIED is seconds in MediaStore; DATE_TAKEN
+            // and EXIF are millis. Filename date is the last
+            // resort before sorting by upload time.
             val takenAt = item.dateTaken.takeIf { it > 0 }
-                ?: exifTakenAt(bytes)
+                ?: exifTakenAt(bytes).takeIf { it > 0 }
+                ?: (item.dateModified * 1000).takeIf { it > 0 }
+                ?: filenameTakenAt(item.name)
             val (thumbs, w, h) = withContext(Dispatchers.Default) {
                 makeEncryptedThumbs(bytes)
             }
@@ -783,12 +788,4 @@ class BackupWorker(ctx: Context, params: WorkerParameters) :
         }
     }
 
-    private fun exifTakenAt(bytes: ByteArray): Long = runCatching {
-        val exif = ExifInterface(ByteArrayInputStream(bytes))
-        val raw = exif.getAttribute(ExifInterface.TAG_DATETIME_ORIGINAL)
-            ?: exif.getAttribute(ExifInterface.TAG_DATETIME)
-        if (raw.isNullOrBlank()) 0L else
-            SimpleDateFormat("yyyy:MM:dd HH:mm:ss", Locale.US)
-                .parse(raw)?.time ?: 0L
-    }.getOrDefault(0L)
 }

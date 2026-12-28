@@ -981,19 +981,8 @@ internal fun ZipMappingScreen(
                                     "avif" -> "image/avif"
                                     else -> "image/jpeg"
                                 }
-                                val takenAt = runCatching {
-                                    val exif = ExifInterface(
-                                        ByteArrayInputStream(bytes))
-                                    val raw = exif.getAttribute(
-                                        ExifInterface.TAG_DATETIME_ORIGINAL)
-                                        ?: exif.getAttribute(
-                                            ExifInterface.TAG_DATETIME)
-                                    if (raw.isNullOrBlank()) 0L else
-                                        SimpleDateFormat(
-                                            "yyyy:MM:dd HH:mm:ss",
-                                            Locale.US).parse(raw)?.time
-                                            ?: 0L
-                                }.getOrDefault(0L).takeIf { it > 0 }
+                                val takenAt = exifTakenAt(bytes)
+                                    .takeIf { it > 0 }
                                     ?: entry.time.coerceAtLeast(0L)
                                 val (thumbs, w, h) =
                                     withContext(Dispatchers.Default) {
